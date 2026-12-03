@@ -135,6 +135,8 @@ input::placeholder { color: var(--text-disabled-dark-transparent); }
 input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 input::-webkit-inner-spin-button, input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 aside input[type="number"] { width: 4.5rem; }
+aside input[type="range"] { width: 7rem; padding: 0; accent-color: var(--theme); cursor: pointer; }
+aside input[type="range"]:disabled { cursor: default; }
 aside select { max-width: 12em; }
 select option { background-color: rgb(10, 10, 10); color: var(--text-dark); }
 button:focus-visible { outline: 2px solid var(--theme); outline-offset: 2px; }

@@ -48,11 +48,19 @@ end
 
 -- The obstacles of the game's races. An actor of these looks along its X
 -- axis, which is the direction it is jumped in; the rails lie along Y.
--- `width` and `height` are what the blueprint is built for, in metres; other
--- sizes are reached by scaling the actor.
+-- `width` and `height` are what the blueprint is built for, in metres. The
+-- game never scales these; another size is built from the parts of the
+-- obstacle, see `shape_obstacle`.
 local OBSTACLES = {
     vertical = { asset = "/Game/Blueprints/Races/Objectives/Jumps/BP_JumpingObstacle_Vertical", width = 4.0, height = 1.0 },
 }
+-- The game sorts an obstacle by its height into five bands of 25 cm, from
+-- "very low" to "very high", and a horse refuses what is higher than the
+-- last one, at about 1.62 m. These are the middles of the bands.
+local HEIGHTS = { 0.5, 0.75, 1.0, 1.25, 1.5 }
+-- The game has rails of these lengths.
+local WIDTHS = { 3, 4, 5 }
+local RAIL_ASSET = "/Game/Art/Environment/RaceObjects/SM_JumpPosts_HorisontalBarrier_%dm_A"
 local START_ASSET = "/Game/Blueprints/Races/Objectives/Gates/BP_RaceGate"
 local FINISH_ASSET = "/Game/Blueprints/Races/Objectives/BP_RaceFinishLine"
 local GATE_WIDTH = 4.0 -- between the flags of the two blueprints above
@@ -72,6 +80,18 @@ local function load_class(asset)
         class = StaticFindObject(class_path)
         if valid(class) then return class end
     end
+    log_once("The game doesn't have " .. asset .. " or it can't be loaded.")
+    return nil
+end
+
+-- An asset that is no blueprint, as a mesh, loaded if the game hasn't yet.
+local function load_object(asset)
+    local path = asset .. "." .. asset:match("[^/]+$")
+    local found = StaticFindObject(path)
+    if valid(found) then return found end
+    pcall(LoadAsset, path)
+    found = StaticFindObject(path)
+    if valid(found) then return found end
     log_once("The game doesn't have " .. asset .. " or it can't be loaded.")
     return nil
 end
@@ -179,6 +199,16 @@ local function number_in(value, low, high, default)
     return math.max(low, math.min(high, value))
 end
 
+-- The one of `choices` that is nearest to `value`.
+local function nearest(value, choices, default)
+    if type(value) ~= "number" or value ~= value then return default end
+    local best = choices[1]
+    for _, choice in ipairs(choices) do
+        if math.abs(choice - value) < math.abs(best - value) then best = choice end
+    end
+    return best
+end
+
 local function read_line(value, label)
     if type(value) ~= "table" then error(label .. " is missing", 0) end
     return {
@@ -231,8 +261,8 @@ local function read_course(name)
             x = number_in(value.x, -500, 500, 0),
             y = number_in(value.y, -500, 500, 0),
             rotation = number_in(value.rotation, -360, 360, 0),
-            width = number_in(value.width, 3, 6, kind.width),
-            height = number_in(value.height, 0.4, 1.6, kind.height),
+            width = nearest(value.width, WIDTHS, kind.width),
+            height = nearest(value.height, HEIGHTS, kind.height),
             both = value.direction == "both",
         }
     end
@@ -501,11 +531,103 @@ local function spawn_label(world, place, text, size)
     return actor
 end
 
--- The game's arrow over an objective is scaled with it. This keeps it as the
--- game shows it.
+-- The game's arrow over a line is scaled with it. This keeps it as the game
+-- shows it.
 local function keep_arrow(actor, scale)
     try("the shape of the arrow", function()
         actor.ArrowPivot:SetRelativeScale3D({ X = 1 / scale.X, Y = 1 / scale.Y, Z = 1 / scale.Z })
+    end)
+end
+
+-- How high the rails of an obstacle lie, in centimetres from the top one
+-- down: one rail for a very low obstacle, two for a low one, otherwise three,
+-- spread as on the game's own obstacle of 1 m (99, 67 and 36 cm).
+local function rail_heights(height)
+    local top = height * 100 - 1.2
+    local count = height < 0.625 and 1 or height < 0.875 and 2 or 3
+    local lowest = math.max(36, top * 0.4)
+    local heights = {}
+    for index = 1, count do
+        heights[index] = count == 1 and top or top - (top - lowest) * (index - 1) / (count - 1)
+    end
+    return heights
+end
+
+local MOVABLE = 2 -- EComponentMobility
+local NO_COLLISION = 0
+
+-- Moves a part of an actor within it, by `aside` along its rails and to the
+-- height `up` if one is given. The game only moves parts that may move.
+local function move_part(part, aside, up)
+    part:SetMobility(MOVABLE)
+    local at = part.RelativeLocation
+    part:K2_SetRelativeLocation({ X = at.X, Y = at.Y + aside, Z = up or at.Z }, false, {}, true)
+end
+
+local function hide_part(part)
+    part:SetVisibility(false, false)
+    part:SetCollisionEnabled(NO_COLLISION)
+end
+
+-- Builds the width and the height of an obstacle from its parts, as the game
+-- would have: rails of the game's lengths between posts that stand further
+-- apart, and rails, with what holds them, further up or down the posts. The
+-- actor isn't scaled, which would stretch the posts and the rails.
+local function shape_obstacle(actor, obstacle, kind)
+    local width, height = obstacle.width, obstacle.height
+    local posts = {
+        { post = "SM_JumpPosts_Flag_L_A_0", side = -1, holders = { "StaticMesh", "SM_JumpPosts_HorisontalBarrier_Holder_A1", "SM_JumpPosts_HorisontalBarrier_Holder_A" } },
+        { post = "SM_JumpPosts_Flag_R_A_0", side = 1, holders = { "StaticMesh2", "StaticMesh1", "SM_JumpPosts_HorisontalBarrier_Holder_A2" } },
+    }
+    local rails = { "TopRail", "MidRail", "BottomRail" }
+    -- The top rail hangs on a point of its own, to which the game puts it back after a knockdown.
+    local moved = { "TopRailAnchorPoint", "MidRail", "BottomRail" }
+    local heights = rail_heights(height)
+
+    if width ~= kind.width then
+        try("the posts of an obstacle", function()
+            for _, side in ipairs(posts) do move_part(actor[side.post], side.side * (width - kind.width) * 50) end
+        end)
+        try("the rails of an obstacle", function()
+            local mesh = load_object(RAIL_ASSET:format(width))
+            if not mesh then return end
+            for _, name in ipairs(rails) do
+                actor[name]:SetMobility(MOVABLE)
+                actor[name]:SetStaticMesh(mesh)
+            end
+        end)
+    end
+    if height ~= kind.height then
+        try("the height of the rails", function()
+            for index, name in ipairs(moved) do
+                if heights[index] then
+                    actor[name]:SetMobility(MOVABLE)
+                    actor[rails[index]]:SetMobility(MOVABLE)
+                    move_part(actor[name], 0, heights[index])
+                else
+                    hide_part(actor[rails[index]])
+                end
+            end
+        end)
+        try("what holds the rails", function()
+            for _, side in ipairs(posts) do
+                for index, name in ipairs(side.holders) do
+                    if heights[index] then move_part(actor[name], 0, heights[index] - 0.5) else hide_part(actor[name]) end
+                end
+            end
+        end)
+        if height > kind.height then
+            try("the height of the arrow", function()
+                local pivot = actor.ArrowPivot
+                move_part(pivot, 0, pivot.RelativeLocation.Z + (height - kind.height) * 100)
+            end)
+        end
+    end
+    -- What the horse jumps: the game reads the size of this box, not the rails.
+    try("the size of the jump", function()
+        local box = actor.BoxJumpingObstacle
+        box.Width = box.Width + (width - kind.width) * 100
+        box.Height = height * 100
     end)
 end
 
@@ -518,9 +640,7 @@ local function spawn_obstacle(world, obstacle, place)
         log_once("The game didn't put " .. kind.asset .. " into the world.")
         return nil
     end
-    local scale = { X = 1, Y = obstacle.width / kind.width, Z = obstacle.height / kind.height }
-    actor:SetActorScale3D(scale)
-    keep_arrow(actor, scale)
+    shape_obstacle(actor, obstacle, kind)
     show_objective(actor)
     -- What makes it jumpable: the game looks for these components around the horse.
     try("the jumping component", function()
@@ -1252,8 +1372,9 @@ local function describe(output)
         for index, obstacle in ipairs(built.obstacles) do
             try("describing an obstacle", function()
                 local box = obstacle.actor.BoxJumpingObstacle
-                line(string.format("obstacle %d: hidden %s, enabled %s, splines %d", index, tostring(obstacle.actor.bHidden),
-                    tostring(box.bEnabled), box.Splines:GetArrayNum()))
+                line(string.format("obstacle %d: hidden %s, enabled %s, splines %d, jump %.0f wide and %.0f high, top rail at %.0f", index,
+                    tostring(obstacle.actor.bHidden), tostring(box.bEnabled), box.Splines:GetArrayNum(), box.Width, box.Height,
+                    obstacle.actor.TopRailAnchorPoint.RelativeLocation.Z))
             end)
         end
     end

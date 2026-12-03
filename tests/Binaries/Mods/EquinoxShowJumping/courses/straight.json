@@ -5,8 +5,8 @@
   "start": { "x": 0, "y": 5, "rotation": 0, "width": 4 },
   "finish": { "x": 0, "y": 45, "rotation": 0, "width": 4 },
   "obstacles": [
-    { "type": "vertical", "x": 0, "y": 15, "rotation": 0, "width": 4, "height": 1.2 },
-    { "type": "vertical", "x": 0, "y": 25, "rotation": 0, "width": 4, "height": 1 },
+    { "type": "vertical", "x": 0, "y": 15, "rotation": 0, "width": 5, "height": 1.2 },
+    { "type": "vertical", "x": 0, "y": 25, "rotation": 0, "width": 3, "height": 0.5 },
     { "type": "vertical", "x": 0, "y": 35, "rotation": 0, "width": 4, "height": 1 }
   ],
   "rules": { "timeAllowed": 20, "knockdownFaults": 4, "refusalFaults": 4, "refusalsToEliminate": 3, "timeFaultSeconds": 4 }

@@ -10,9 +10,18 @@
     const LIMITS = {
         position: [-500, 500],
         lineWidth: [2, 12],
-        obstacleWidth: [3, 6],
-        height: [0.4, 1.6],
     };
+    // The rails the game has, in metres.
+    const WIDTHS = [3, 4, 5];
+    // The game sorts a jump by its height into five bands and a horse refuses
+    // what is higher: these are the middles of the bands, in metres.
+    const HEIGHTS = [
+        { value: 0.5, label: 'very low' },
+        { value: 0.75, label: 'low' },
+        { value: 1, label: 'medium' },
+        { value: 1.25, label: 'high' },
+        { value: 1.5, label: 'very high' },
+    ];
     const RULES = {
         timeAllowed: [5, 3600, 90],
         knockdownFaults: [0, 100, 4],
@@ -48,6 +57,14 @@
         }
         return Math.min(high, Math.max(low, value));
     }
+
+    // The one of the choices that is nearest to the value.
+    function nearest(value, choices, standard) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return standard;
+        return choices.reduce((best, choice) => (Math.abs(choice - value) < Math.abs(best - value) ? choice : best));
+    }
+
+    const heightOf = (value) => nearest(value, HEIGHTS.map((height) => height.value), 1);
 
     function heading(value) {
         return ((number(value, [-360, 360], 0) % 360) + 360) % 360;
@@ -85,8 +102,8 @@
                     x: number(value.x, LIMITS.position, 0),
                     y: number(value.y, LIMITS.position, 0),
                     rotation: heading(value.rotation),
-                    width: number(value.width, LIMITS.obstacleWidth, 4),
-                    height: number(value.height, LIMITS.height, 1),
+                    width: nearest(value.width, WIDTHS, 4),
+                    height: heightOf(value.height),
                     direction: value.direction === 'both' ? 'both' : 'forward',
                 };
             }),
@@ -201,10 +218,17 @@
         $('selected-title').textContent = !item ? 'Nothing selected'
             : isObstacle ? `Obstacle ${selected + 1}` : selected === 'start' ? 'Start' : 'Finish';
         for (const id of ['x', 'y', 'rotation', 'width']) set(id, item?.[id], Boolean(item));
-        const [low, high] = isObstacle ? LIMITS.obstacleWidth : LIMITS.lineWidth;
+        const [low, high] = isObstacle ? [WIDTHS[0], WIDTHS.at(-1)] : LIMITS.lineWidth;
         $('width').min = String(low);
         $('width').max = String(high);
-        set('height', item?.height, isObstacle);
+        $('width').step = isObstacle ? '1' : '0.5';
+        // The height is a slider over the game's five heights. A slider is
+        // never empty: without an obstacle it rests in the middle.
+        const step = isObstacle ? HEIGHTS.findIndex((height) => height.value === item.height) : 2;
+        $('height').disabled = !isObstacle;
+        $('height').value = String(step);
+        $('height').setAttribute('aria-valuetext', isObstacle ? `${HEIGHTS[step].value} m, ${HEIGHTS[step].label}` : '');
+        $('height-text').textContent = isObstacle ? `${HEIGHTS[step].value} m · ${HEIGHTS[step].label}` : '';
         set('direction', item?.direction, isObstacle);
         for (const id of ['earlier', 'later', 'remove']) $(id).disabled = !isObstacle;
     }
@@ -357,9 +381,9 @@
     onNumber('y', (value) => { itemOf(selected).y = number(value, LIMITS.position); });
     onNumber('rotation', (value) => { itemOf(selected).rotation = heading(value); });
     onNumber('width', (value) => {
-        itemOf(selected).width = number(value, typeof selected === 'number' ? LIMITS.obstacleWidth : LIMITS.lineWidth);
+        itemOf(selected).width = typeof selected === 'number' ? nearest(value, WIDTHS) : number(value, LIMITS.lineWidth);
     });
-    onNumber('height', (value) => { itemOf(selected).height = number(value, LIMITS.height); });
+    onNumber('height', (value) => { itemOf(selected).height = HEIGHTS[number(Math.round(value), [0, HEIGHTS.length - 1])].value; });
     for (const [key, [low, high]] of Object.entries(RULES)) {
         onNumber(key, (value) => { course.rules[key] = number(value, [low, high]); });
     }

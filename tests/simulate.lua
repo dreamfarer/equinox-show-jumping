@@ -75,6 +75,21 @@ local race_component = object({
     end,
 })
 
+-- A part of an obstacle of the game, where the blueprint puts it. As in the
+-- game, it only moves and only takes another mesh once it may move.
+local function obstacle_part(y, z)
+    return object({
+        RelativeLocation = { X = 0, Y = y, Z = z }, shown = true,
+        SetMobility = function(self, mobility) self.mobility = mobility end,
+        K2_SetRelativeLocation = function(self, place) if self.mobility == 2 then self.RelativeLocation = place end end,
+        SetStaticMesh = function(self, mesh) if self.mobility == 2 then self.mesh = mesh.path end end,
+        SetVisibility = function(self, shown) self.shown = shown end,
+        SetCollisionEnabled = function() end,
+        SetRelativeScale3D = function(self, scale) self.scale = scale end,
+        IsSimulatingPhysics = function() return false end,
+    })
+end
+
 local function actor(class, location, rotation)
     local result = object({
         class = class, location = location, rotation = rotation,
@@ -93,12 +108,17 @@ local function actor(class, location, rotation)
         ShowObjective = function() end, SetActorHiddenInGame = function() end, SetActorEnableCollision = function() end,
         K2_DestroyActor = function(self) self.IsValid = function() return false end end,
         -- Of an objective of a race: the arrow over it.
-        ArrowPivot = object({ SetRelativeScale3D = function(self, scale) self.scale = scale end }),
+        ArrowPivot = obstacle_part(0, 30),
         OnSetAsCurrent = function(self) self.arrow = true end,
         ["Reset the Objective"] = function(self) self.arrow = false end,
         ProcessJumpingFeedback = function(self) self.knocked = true end,
-        BoxJumpingObstacle = object({ ForceUpdateSplines = function() end, Splines = array(4) }),
-        TopRail = object({ IsSimulatingPhysics = function() return false end }),
+        BoxJumpingObstacle = object({ ForceUpdateSplines = function(self) self.updated = self.Height end, Splines = array(4), Width = 354.5, Height = 100 }),
+        -- Of the game's vertical: two posts, three rails and what holds them.
+        SM_JumpPosts_Flag_L_A_0 = obstacle_part(-206.7, 0), SM_JumpPosts_Flag_R_A_0 = obstacle_part(206.2, 0),
+        TopRailAnchorPoint = obstacle_part(0, 98.8), TopRail = obstacle_part(0, 0),
+        MidRail = obstacle_part(0, 67.5), BottomRail = obstacle_part(0, 35.9),
+        StaticMesh = obstacle_part(0, 98.5), SM_JumpPosts_HorisontalBarrier_Holder_A1 = obstacle_part(0, 67), SM_JumpPosts_HorisontalBarrier_Holder_A = obstacle_part(0, 35.1),
+        StaticMesh2 = obstacle_part(0, 98.5), StaticMesh1 = obstacle_part(0, 67), SM_JumpPosts_HorisontalBarrier_Holder_A2 = obstacle_part(0, 35.1),
         TextRender = object({ SetHorizontalAlignment = function() end, SetWorldSize = function() end, K2_SetText = function(self, text) self.text = text end }),
     })
     spawned[#spawned + 1] = result
@@ -266,7 +286,21 @@ expect(not used.open and used.size_box.content == used.Text_Message and used.But
 table.remove(spawned, 1) -- the point
 expect(#spawned == 3 + 3 + 2 + 2, "nothing is said when a course is chosen: 3 obstacles with numbers and 2 lines with signs are in the world, not " .. #spawned)
 expect(spawned[1].location.X == 1500 and spawned[1].location.Z == 0, "the first obstacle stands 15 m up the drawing, on the ground")
-expect(math.abs(spawned[1].scale.Z - 1.2) < 1e-9, "an obstacle of 1.2 m is scaled")
+-- An obstacle is built from its parts, not scaled: the first one is 5 m wide
+-- and drawn 1.2 m high, the second one 3 m wide and 0.5 m high, the third one
+-- is the game's own of 4 m and 1 m.
+local function near(value, wanted) return math.abs(value - wanted) < 0.01 end
+local wide, low, plain = spawned[1], spawned[3], spawned[5]
+expect(wide.scale == nil and low.scale == nil, "an obstacle isn't scaled")
+expect(wide.BoxJumpingObstacle.Height == 125 and wide.BoxJumpingObstacle.updated == 125, "a height is the nearest one of the game's five, and the jump is that high")
+expect(near(wide.BoxJumpingObstacle.Width, 454.5) and near(low.BoxJumpingObstacle.Width, 254.5), "the jump is as wide as the obstacle")
+expect(near(wide.SM_JumpPosts_Flag_L_A_0.RelativeLocation.Y, -256.7) and near(wide.SM_JumpPosts_Flag_R_A_0.RelativeLocation.Y, 256.2), "the posts of a wide obstacle stand further apart")
+expect(wide.TopRail.mesh:find("HorisontalBarrier_5m_A", 1, true) and low.BottomRail.mesh:find("HorisontalBarrier_3m_A", 1, true), "the rails are the game's of that length")
+expect(near(wide.TopRailAnchorPoint.RelativeLocation.Z, 123.8) and near(wide.StaticMesh.RelativeLocation.Z, 123.3), "the top rail and what holds it are at the height of the obstacle")
+expect(wide.MidRail.shown and wide.BottomRail.shown and near(wide.BottomRail.RelativeLocation.Z, 49.52), "a high obstacle keeps its three rails, further apart")
+expect(near(wide.ArrowPivot.RelativeLocation.Z, 55), "the arrow is over a high obstacle")
+expect(near(low.TopRailAnchorPoint.RelativeLocation.Z, 48.8) and not low.MidRail.shown and not low.BottomRail.shown and not low.SM_JumpPosts_HorisontalBarrier_Holder_A2.shown, "a very low obstacle has one rail")
+expect(plain.TopRail.mesh == nil and plain.TopRailAnchorPoint.mobility == nil and plain.BoxJumpingObstacle.Height == 100 and near(plain.BoxJumpingObstacle.Width, 354.5), "the game's own obstacle is left as it is")
 
 -- What is next has the game's arrow over it; a round is shown in the game's
 -- display of a race, which the race component of the controller opens.
@@ -290,7 +324,6 @@ local function press_leave()
     hook("InpActEvt_IA_UI_RaceExit_K2Node_EnhancedInputActionEvent_1")(parameter(race_component))
     loop()
 end
-expect(math.abs(obstacles[1].ArrowPivot.scale.Z - 1 / 1.2) < 1e-9, "the arrow of a scaled obstacle keeps its shape")
 
 -- A clear round in 8 seconds.
 ride(0, 0, 0.1)

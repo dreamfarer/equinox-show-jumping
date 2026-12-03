@@ -31,8 +31,8 @@
           "x": { "$ref": "#/$defs/position" },
           "y": { "$ref": "#/$defs/position" },
           "rotation": { "$ref": "#/$defs/heading", "description": "The direction it is jumped in." },
-          "width": { "type": "number", "minimum": 3, "maximum": 6, "default": 4 },
-          "height": { "type": "number", "minimum": 0.4, "maximum": 1.6, "default": 1 },
+          "width": { "enum": [3, 4, 5], "default": 4, "description": "The lengths of the rails the game has. The mod takes the nearest one." },
+          "height": { "enum": [0.5, 0.75, 1, 1.25, 1.5], "default": 1, "description": "The game's five heights of a jump, from very low to very high. The mod takes the nearest one; a horse refuses what is higher." },
           "direction": { "enum": ["forward", "both"], "default": "forward" }
         }
       }
