@@ -424,7 +424,7 @@
         link.download = fileName();
         link.click();
         URL.revokeObjectURL(url);
-        say(`Saved to your downloads as ${fileName()}. Move it to the courses folder of the mod. ${loadHint(fileName())}`);
+        say('');
     });
 
     $('open').addEventListener('click', () => $('file').click());
