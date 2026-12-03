@@ -1,7 +1,3 @@
-/* The look of equinox-map: dark, translucent panels without borders on the
-   colour of its map tiles, Jost, and one accent colour for what is hovered,
-   focused, or selected. The font is not loaded from anywhere: it is used if it
-   is installed, and the system's font otherwise. */
 :root {
     color-scheme: dark;
     --font-family: Jost;

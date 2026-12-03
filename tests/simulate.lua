@@ -232,8 +232,7 @@ local used = popup
 click("Straight")
 expect(not used.open and used.size_box.content == used.Text_Message and used.Button_OK.visibility == 0, "the message box is closed and as the game left it")
 table.remove(spawned, 1) -- the point
-local texts = SCREEN and 0 or 1 -- what to do next is said over the horse or on the screen
-expect(#spawned == 3 + 3 + 2 + 2 + texts, "3 obstacles with numbers and 2 lines with signs are in the world, not " .. #spawned)
+expect(#spawned == 3 + 3 + 2 + 2, "nothing is said when a course is chosen: 3 obstacles with numbers and 2 lines with signs are in the world, not " .. #spawned)
 expect(spawned[1].location.X == 1500 and spawned[1].location.Z == 0, "the first obstacle stands 15 m up the drawing, on the ground")
 expect(math.abs(spawned[1].scale.Z - 1.2) < 1e-9, "an obstacle of 1.2 m is scaled")
 
@@ -306,6 +305,21 @@ expect(sized, "four corners give the size of the arena")
 expect(printed[#printed]:find("Outside of the arena", 1, true) and printed[#printed]:find("the finish", 1, true), "what stands outside of the arena is named, not: " .. printed[#printed])
 local settings = io.open("tests/Binaries/Mods/EquinoxShowJumping/settings.txt"):read("a")
 expect(settings:find("anchor_x=3000.0", 1, true) and settings:find("anchor_yaw=0.00", 1, true) and settings:find("arena_length=40.0", 1, true), "the middle and the heading of the arena are remembered: " .. settings)
+
+-- Leaving the measured arena ends the round, without a result. The course now
+-- stands around the middle at 30 m: its start is 35 m up the world.
+result = last_result()
+ride(0, 30, 2)
+ride(0, 36, 1)
+ride(11, 36, 1)
+local function said(text)
+    for _, line in ipairs(printed) do if line:find(text, 1, true) then return true end end
+end
+expect(not said("left the arena"), "the round goes on up to 2 m past the edge of the arena")
+ride(13, 36, 1)
+expect(said("You left the arena: the round is over"), "leaving the arena ends the round with a message")
+expect(last_result() == result, "a round that was left has no result")
+
 console("menu")
 loop()
 expect(#buttons == 2 and buttons[1].text == "Straight  (built)" and buttons[2].text == "No course", "the list says which course is built and offers to take it away")

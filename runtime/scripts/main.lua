@@ -579,6 +579,18 @@ end
 
 local board_tick, rebuild -- further down
 
+-- Whether this place of the world is outside of the measured arena. The arena
+-- was measured with the horse in its corners, which is not to the centimetre.
+local ARENA_MARGIN = 200 -- cm
+local function left_arena(x, y)
+    if not arena or course.temporary then return false end -- not measured, or `esj test`, which stands anywhere
+    local heading = math.rad(anchor.yaw)
+    local dx, dy = x - anchor.x, y - anchor.y
+    local up = dx * math.cos(heading) + dy * math.sin(heading)
+    local right = dy * math.cos(heading) - dx * math.sin(heading)
+    return math.abs(right) > arena.width * 50 + ARENA_MARGIN or math.abs(up) > arena.length * 50 + ARENA_MARGIN
+end
+
 local function tick()
     board_tick()
     if not built then return rebuild() end
@@ -636,6 +648,11 @@ local function tick()
     end
     if run and now - run.started > course.rules.time_allowed * 2 then
         end_run(now, "eliminated", now - run.started)
+    end
+    if run and left_arena(x, y) then
+        -- The round is given up: over without a result.
+        run = nil
+        say("You left the arena: the round is over", 8, now)
     end
 
     -- What was crossed since the last tick. A way of more than 20 m is a teleport.
@@ -948,7 +965,6 @@ local function open_menu()
         add(entry.title .. (current and "  (built)" or ""), function()
             local ok, problem = load_course(entry.name)
             if ok then
-                say(course.title .. ": ride through the start", 6)
                 local warning = outside_arena()
                 if warning then log(warning) end
             else

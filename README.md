@@ -14,7 +14,7 @@ You need the game on [Steam](https://store.steampowered.com/app/3258290/Equinox_
 3. Close the game and copy the `ThunderHorse` folder of the release into the folder of the game, so that it merges with the `ThunderHorse` folder that is there. If UE4SS is there already, its settings and its list of mods are replaced.
 4. Draw a course: open `editor/index.html` of the release in a browser and save the course to `ThunderHorse/Binaries/Win64/ue4ss/Mods/EquinoxShowJumping/courses` of the game.
 5. Start the game, go to the race board next to the riding arena, and choose your course at **Show jumping**.
-6. Ride through the start, jump the obstacles in the order of their numbers, and ride through the finish.
+6. Ride through the start, jump the obstacles in the order of their numbers, and ride through the finish. Leaving the arena ends the round.
 
 To remove the mod, delete `EquinoxShowJumping` from `ThunderHorse/Binaries/Win64/ue4ss/Mods`. To remove UE4SS as well, delete `dwmapi.dll` and `ue4ss` from `ThunderHorse/Binaries/Win64`.
 
