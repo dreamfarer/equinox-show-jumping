@@ -1,0 +1,1140 @@
+-- Equinox Show Jumping, the part that runs in the game: a UE4SS Lua mod.
+--
+-- It builds a course of the game's own show jumping obstacles from a JSON file
+-- and judges a round over it: time, knockdowns, refusals.
+--
+-- The obstacles exist on this computer only. The jump itself is the game's:
+-- the client asks the server to jump along a path, as it does at every other
+-- obstacle of the game, and the server doesn't need to know the obstacle.
+--
+-- A course is chosen at the race board next to the arena, which gets a second
+-- point to interact with. `esj` in the console of the game measures the arena
+-- and says what the mod sees, see HELP below.
+
+local json = require("json")
+local UEHelpers = require("UEHelpers")
+
+
+local function log(text)
+    print("[EquinoxShowJumping] " .. text .. "\n")
+end
+
+-- The same message is logged once, not on every tick.
+local logged = {}
+local function log_once(text)
+    if logged[text] then return end
+    logged[text] = true
+    log(text)
+end
+
+-- Runs a step that may fail after a game update. Says which one failed, once.
+local function try(label, step)
+    local ok, result = pcall(step)
+    if not ok then
+        log_once(label .. " failed: " .. tostring(result))
+        return nil
+    end
+    return result
+end
+
+local function valid(object)
+    return type(object) == "userdata" and object:IsValid()
+end
+
+---------------------------------------------------------------------------
+-- What the game offers
+---------------------------------------------------------------------------
+
+-- The obstacles of the game's races. An actor of these looks along its X
+-- axis, which is the direction it is jumped in; the rails lie along Y.
+-- `width` and `height` are what the blueprint is built for, in metres; other
+-- sizes are reached by scaling the actor.
+local OBSTACLES = {
+    vertical = { asset = "/Game/Blueprints/Races/Objectives/Jumps/BP_JumpingObstacle_Vertical", width = 4.0, height = 1.0 },
+}
+local START_ASSET = "/Game/Blueprints/Races/Objectives/Gates/BP_RaceGate"
+local FINISH_ASSET = "/Game/Blueprints/Races/Objectives/BP_RaceFinishLine"
+local GATE_WIDTH = 4.0 -- between the flags of the two blueprints above
+local FEEDBACK_FUNCTION = "/Game/Blueprints/Components/AC_MountJumpingComponent.AC_MountJumpingComponent_C:HandleJumpOutcomeFeedback"
+
+-- EMountJumpOutcome
+local SOFT_REFUSAL, HARD_REFUSAL, BAD = 1, 2, 3
+
+-- The class of a blueprint, loaded if the game hasn't yet.
+local function load_class(asset)
+    local name = asset:match("[^/]+$")
+    local class_path = asset .. "." .. name .. "_C"
+    local class = StaticFindObject(class_path)
+    if valid(class) then return class end
+    for _, path in ipairs({ class_path, asset .. "." .. name }) do
+        pcall(LoadAsset, path)
+        class = StaticFindObject(class_path)
+        if valid(class) then return class end
+    end
+    log_once("The game doesn't have " .. asset .. " or it can't be loaded.")
+    return nil
+end
+
+local controller_cache
+local function get_controller()
+    if not valid(controller_cache) then controller_cache = FindFirstOf("ThunderPlayerController") end
+    return valid(controller_cache) and controller_cache or nil
+end
+
+-- Who is judged: the horse if the player rides it, otherwise the player.
+-- Returns the actor, whether it is ridden, and the horse.
+local function get_subject()
+    local controller = get_controller()
+    if not controller then return nil end
+    local mount = controller.OwnedMountCharacter
+    if valid(mount) and valid(try("GetRider", function() return mount:GetRider() end)) then
+        return mount, true, mount
+    end
+    local character = controller.PlayerCharacter
+    if valid(character) then return character, false, nil end
+    return nil
+end
+
+-- Where the actor stands: the point on the ground under it, and its heading.
+local function feet_of(actor)
+    local location = actor:K2_GetActorLocation()
+    local half_height = try("capsule height", function() return actor.CapsuleComponent:GetScaledCapsuleHalfHeight() end) or 0
+    return { x = location.X, y = location.Y, z = location.Z - half_height, yaw = actor:K2_GetActorRotation().Yaw }
+end
+
+local function game_time(world)
+    return UEHelpers.GetKismetSystemLibrary():GetGameTimeInSeconds(world)
+end
+
+local function make_text(text)
+    if type(FText) == "function" or type(FText) == "table" or type(FText) == "userdata" then
+        local ok, result = pcall(FText, text)
+        if ok and result then return result end
+    end
+    return UEHelpers.GetKismetTextLibrary():Conv_StringToText(text)
+end
+
+---------------------------------------------------------------------------
+-- Files of the mod: settings.txt, courses/, results.csv
+---------------------------------------------------------------------------
+
+local folder = debug.getinfo(1, "S").source:match("^@(.*)[/\\][^/\\]+[/\\][^/\\]+$")
+
+-- Where the middle of the drawing is in the world and where its upper edge
+-- points to, in centimetres and degrees of the game: the riding arena of the
+-- game (Green Island), as measured with `esj corner` on 2026-12-03, with its
+-- size below. `esj corner` and `esj anchor` replace both.
+local anchor = { x = 25871.9, y = -13359.5, z = -3506.0, yaw = 120.0 }
+local course_name = nil
+-- Where the state of the round is shown: "screen" as a line on the screen,
+-- "world" as text over the horse, "off" not at all.
+local hud_mode = "screen"
+local arena = { width = 35.4, length = 64.4 } -- in metres; nil after `esj anchor`, which doesn't measure
+local corners = {}   -- the corners entered so far
+
+local function load_settings()
+    local file = folder and io.open(folder .. "/settings.txt", "r")
+    if not file then return end
+    local values = {}
+    for line in file:lines() do
+        local key, value = line:match("^([%w_]+)=(.*)$")
+        if key then values[key] = value end
+    end
+    file:close()
+    local x, y, z, yaw = tonumber(values.anchor_x), tonumber(values.anchor_y), tonumber(values.anchor_z), tonumber(values.anchor_yaw)
+    if x and y and z and yaw then anchor = { x = x, y = y, z = z, yaw = yaw } end
+    if values.course and values.course:match("^[%w_%-]+$") then course_name = values.course end
+    if values.hud == "world" or values.hud == "off" then hud_mode = values.hud end
+    local width, length = tonumber(values.arena_width), tonumber(values.arena_length)
+    if width and length and width > 0 and length > 0 then arena = { width = width, length = length } end
+end
+
+local function save_settings()
+    local file = folder and io.open(folder .. "/settings.txt", "w")
+    if not file then return log_once("settings.txt can't be written: nothing is remembered.") end
+    file:write(string.format("anchor_x=%.1f\nanchor_y=%.1f\nanchor_z=%.1f\nanchor_yaw=%.2f\n", anchor.x, anchor.y, anchor.z, anchor.yaw))
+    if course_name then file:write("course=", course_name, "\n") end
+    file:write("hud=", hud_mode, "\n")
+    if arena then file:write(string.format("arena_width=%.1f\narena_length=%.1f\n", arena.width, arena.length)) end
+    file:close()
+end
+
+local function number_in(value, low, high, default)
+    if type(value) ~= "number" or value ~= value then return default end
+    return math.max(low, math.min(high, value))
+end
+
+local function read_line(value, label)
+    if type(value) ~= "table" then error(label .. " is missing", 0) end
+    return {
+        x = number_in(value.x, -500, 500, 0),
+        y = number_in(value.y, -500, 500, 0),
+        rotation = number_in(value.rotation, -360, 360, 0),
+        width = number_in(value.width, 2, 12, GATE_WIDTH),
+    }
+end
+
+-- Reads and checks courses/<name>.json. Everything is checked and limited
+-- here: a course may come from someone else.
+local function read_course(name)
+    if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
+        error("the name of a course has letters, digits, - and _ only", 0)
+    end
+    local file = io.open(folder .. "/courses/" .. name .. ".json", "r")
+    if not file then error("there is no " .. name .. ".json in the courses folder of the mod", 0) end
+    local text = file:read("a")
+    file:close()
+    local data = json.decode(text)
+    if type(data) ~= "table" or data.version ~= 1 then error("not a course of version 1", 0) end
+    if type(data.obstacles) ~= "table" or #data.obstacles < 1 or #data.obstacles > 30 then
+        error("a course has 1 to 30 obstacles", 0)
+    end
+
+    local rules = type(data.rules) == "table" and data.rules or {}
+    local course = {
+        name = name,
+        title = type(data.name) == "string" and data.name:sub(1, 60) or name,
+        start = read_line(data.start, "start"),
+        finish = read_line(data.finish, "finish"),
+        obstacles = {},
+        rules = {
+            time_allowed = number_in(rules.timeAllowed, 5, 3600, 90),
+            knockdown = number_in(rules.knockdownFaults, 0, 100, 4),
+            refusal = number_in(rules.refusalFaults, 0, 100, 4),
+            refusals_to_eliminate = math.floor(number_in(rules.refusalsToEliminate, 1, 100, 3)),
+            time_fault_seconds = number_in(rules.timeFaultSeconds, 0.1, 60, 4),
+        },
+    }
+    for index, value in ipairs(data.obstacles) do
+        local kind_name = type(value) == "table" and value.type
+        if not kind_name or not OBSTACLES[kind_name] then
+            error(string.format("obstacle %d has no type the mod knows", index), 0)
+        end
+        local kind = OBSTACLES[kind_name]
+        course.obstacles[index] = {
+            type = kind_name,
+            x = number_in(value.x, -500, 500, 0),
+            y = number_in(value.y, -500, 500, 0),
+            rotation = number_in(value.rotation, -360, 360, 0),
+            width = number_in(value.width, 3, 6, kind.width),
+            height = number_in(value.height, 0.4, 1.6, kind.height),
+            both = value.direction == "both",
+        }
+    end
+    return course
+end
+
+local function save_result(course, result)
+    local path = folder .. "/results.csv"
+    local exists = io.open(path, "r")
+    if exists then exists:close() end
+    local file = io.open(path, "a")
+    if not file then return log_once("results.csv can't be written.") end
+    if not exists then file:write("date,course,outcome,time,jump_faults,time_faults,faults,knockdowns,refusals\n") end
+    file:write(string.format("%s,%s,%s,%.2f,%d,%d,%d,%d,%d\n", os.date("%Y-%m-%d %H:%M:%S"), course.name, result.outcome,
+        result.time, result.jump_faults, result.time_faults, result.faults, result.knockdowns, result.refusals))
+    file:close()
+end
+
+---------------------------------------------------------------------------
+-- From the drawing to the world
+--
+-- A course is drawn in metres around the middle of the arena: x to the right,
+-- y up, a rotation clockwise from up, as a compass. The anchor says where
+-- that middle is in the world and which heading "up" has there.
+---------------------------------------------------------------------------
+
+local function to_world(origin, x, y, rotation)
+    local heading = math.rad(origin.yaw)
+    local forward_x, forward_y = math.cos(heading), math.sin(heading)
+    local right_x, right_y = -forward_y, forward_x
+    return {
+        x = origin.x + (forward_x * y + right_x * x) * 100,
+        y = origin.y + (forward_y * y + right_y * x) * 100,
+        z = origin.z,
+        yaw = origin.yaw + rotation,
+    }
+end
+
+-- A line on the ground that is crossed: at `place`, across its heading.
+local function make_line(place, width)
+    local heading = math.rad(place.yaw)
+    return {
+        x = place.x, y = place.y,
+        forward_x = math.cos(heading), forward_y = math.sin(heading),
+        half = width * 50,
+    }
+end
+
+-- Whether the way from (x0, y0) to (x1, y1) crosses the line. Returns the
+-- direction (1 along its heading, -1 against it) and how far along the way.
+local function crossing(line, x0, y0, x1, y1, margin)
+    local before = (x0 - line.x) * line.forward_x + (y0 - line.y) * line.forward_y
+    local after = (x1 - line.x) * line.forward_x + (y1 - line.y) * line.forward_y
+    if (before < 0) == (after < 0) then return nil end
+    local fraction = before / (before - after)
+    local cross_x, cross_y = x0 + (x1 - x0) * fraction, y0 + (y1 - y0) * fraction
+    local aside = -(cross_x - line.x) * line.forward_y + (cross_y - line.y) * line.forward_x
+    if math.abs(aside) > line.half + (margin or 0) then return nil end
+    return after >= 0 and 1 or -1, fraction
+end
+
+---------------------------------------------------------------------------
+-- The course in the world
+---------------------------------------------------------------------------
+
+local course = nil -- the course that was read
+local built = nil  -- what stands in the world: { world, actors, obstacles, start, finish }
+local hud = nil    -- what shows the state of the round: { widget, block, text } or { actor, text }
+
+local function spawn(world, class, place)
+    return world:SpawnActor(class, { X = place.x, Y = place.y, Z = place.z }, { Pitch = 0, Yaw = place.yaw, Roll = 0 })
+end
+
+-- The game hides the objectives of a race that isn't running.
+local function show_objective(actor)
+    try("bHiddenOutsideOfRace", function() actor.bHiddenOutsideOfRace = false end)
+    try("ShowObjective", function() actor:ShowObjective() end)
+    try("SetActorHiddenInGame", function() actor:SetActorHiddenInGame(false) end)
+    try("SetActorEnableCollision", function() actor:SetActorEnableCollision(true) end)
+end
+
+local function spawn_label(world, place, text, size)
+    local class = StaticFindObject("/Script/Engine.TextRenderActor")
+    if not valid(class) then return nil end
+    local actor = spawn(world, class, place)
+    if not valid(actor) then return nil end
+    local component = actor.TextRender
+    component:SetHorizontalAlignment(1) -- centred
+    component:SetWorldSize(size)
+    component:K2_SetText(make_text(text))
+    return actor
+end
+
+local function spawn_obstacle(world, obstacle, place)
+    local kind = OBSTACLES[obstacle.type]
+    local class = load_class(kind.asset)
+    if not class then return nil end
+    local actor = spawn(world, class, place)
+    if not valid(actor) then
+        log_once("The game didn't put " .. kind.asset .. " into the world.")
+        return nil
+    end
+    local scale = { X = 1, Y = obstacle.width / kind.width, Z = obstacle.height / kind.height }
+    actor:SetActorScale3D(scale)
+    show_objective(actor)
+    -- What makes it jumpable: the game looks for these components around the horse.
+    try("the jumping component", function()
+        local box = actor.BoxJumpingObstacle
+        box.bEnabled = true
+        box:ForceUpdateSplines()
+    end)
+    return actor
+end
+
+-- The game keeps a list of the obstacles that can be jumped. A component is
+-- only taken off it when it ends while it is enabled (EndPlay of
+-- JumpingObstacleComponent); one that ends disabled stays on the list as a
+-- pointer to freed memory, and the game crashes when a horse looks around.
+local function enable_box(actor)
+    pcall(function()
+        local box = actor.BoxJumpingObstacle
+        if valid(box) then box.bEnabled = true end
+    end)
+end
+
+local function destroy(actor)
+    if not valid(actor) then return end
+    enable_box(actor)
+    pcall(function() actor:K2_DestroyActor() end)
+end
+
+local function remove_hud()
+    if hud then
+        destroy(hud.actor)
+        if valid(hud.widget) then pcall(function() hud.widget:RemoveFromParent() end) end
+    end
+    hud = nil
+end
+
+local function clear_course()
+    remove_hud()
+    if not built then return end
+    for _, actor in ipairs(built.actors) do destroy(actor) end
+    built = nil
+end
+
+-- Puts `obstacles` and the two lines into the world around `origin`.
+local function build_course(origin)
+    clear_course()
+    local world = UEHelpers.GetWorld()
+    if not valid(world) then return false, "there is no world yet" end
+
+    local result = { world = world, actors = {}, obstacles = {} }
+    local function keep(actor)
+        if valid(actor) then result.actors[#result.actors + 1] = actor end
+        return actor
+    end
+
+    for index, obstacle in ipairs(course.obstacles) do
+        local place = to_world(origin, obstacle.x, obstacle.y, obstacle.rotation)
+        local actor = keep(spawn_obstacle(world, obstacle, place))
+        if not valid(actor) then
+            result.world = nil
+            built = result
+            clear_course()
+            return false, "the obstacles of the game couldn't be put into the world, see UE4SS.log"
+        end
+        result.obstacles[index] = { actor = actor, line = make_line(place, obstacle.width), both = obstacle.both, place = place }
+        -- Its number, on the side it is jumped from.
+        local heading = math.rad(place.yaw)
+        try("the numbers of the obstacles", function()
+            keep(spawn_label(world, {
+                x = place.x - math.sin(heading) * (obstacle.width * 50 + 40),
+                y = place.y + math.cos(heading) * (obstacle.width * 50 + 40),
+                z = place.z + obstacle.height * 100 + 90,
+                yaw = place.yaw + 180,
+            }, tostring(index), 70))
+        end)
+    end
+
+    for key, asset in pairs({ start = START_ASSET, finish = FINISH_ASSET }) do
+        local line = course[key]
+        local place = to_world(origin, line.x, line.y, line.rotation)
+        result[key] = make_line(place, line.width)
+        local class = load_class(asset)
+        if class then
+            local actor = keep(spawn(world, class, place))
+            if valid(actor) then
+                actor:SetActorScale3D({ X = 1, Y = line.width / GATE_WIDTH, Z = 1 })
+                show_objective(actor)
+            end
+        end
+        try("the signs of the lines", function()
+            keep(spawn_label(world, { x = place.x, y = place.y, z = place.z + 260, yaw = place.yaw + 180 }, key == "start" and "START" or "FINISH", 50))
+        end)
+    end
+
+    built = result
+    return true
+end
+
+---------------------------------------------------------------------------
+-- The round
+---------------------------------------------------------------------------
+
+local run = nil          -- the round that is ridden: { started, next, knockdowns, refusals, ... }
+local last = nil         -- where the judged actor was on the last tick: { x, y, time }
+local airborne_at = -100 -- when the horse was last in a jump
+local jump_outcome = 0   -- how the game rated the jump the horse is in
+local feedback = {}      -- outcomes the game reported since the last tick
+local own_jumping = nil  -- address of the jumping component of the own horse
+local message = nil      -- { text, until } shown instead of the state of the round
+
+local function say(text, seconds, now)
+    log(text)
+    -- Without a time, the seconds count from when it is first shown.
+    message = { text = text, until_time = now and now + (seconds or 4) or nil, seconds = seconds }
+end
+
+local function format_time(seconds)
+    return string.format("%d:%05.2f", math.floor(seconds / 60), seconds % 60)
+end
+
+local function jump_faults()
+    return run.knockdowns * course.rules.knockdown + run.refusals * course.rules.refusal
+end
+
+local function end_run(now, outcome, time)
+    local rules = course.rules
+    local over = math.max(0, time - rules.time_allowed)
+    local result = {
+        outcome = outcome,
+        time = time,
+        knockdowns = run.knockdowns,
+        refusals = run.refusals,
+        jump_faults = jump_faults(),
+        time_faults = outcome == "finished" and math.ceil(over / rules.time_fault_seconds - 1e-9) or 0,
+    }
+    result.faults = result.jump_faults + result.time_faults
+    run = nil
+    save_result(course, result)
+    if outcome == "finished" then
+        say(string.format("%s   %s   %s", course.title, result.faults == 0 and "CLEAR ROUND" or (result.faults .. " faults"), format_time(time)), 20, now)
+    else
+        say(course.title .. "   ELIMINATED", 12, now)
+    end
+    log(string.format("Result: %s, time %.2f s, %d knockdowns, %d refusals, %d time faults, %d faults.", outcome, time,
+        result.knockdowns, result.refusals, result.time_faults, result.faults))
+end
+
+-- Lets the rail fall if the game didn't: it only does so when it still knows
+-- which obstacle the jump was for.
+local function knock_rail(obstacle, mount)
+    try("the falling rail", function()
+        local actor = obstacle.actor
+        local rail = actor.TopRail
+        if valid(rail) and not rail:IsSimulatingPhysics() then actor:ProcessJumpingFeedback(mount, BAD) end
+    end)
+end
+
+local function hook_feedback()
+    -- The blueprint is only there once a horse is; tried again until then.
+    local ok = pcall(RegisterHook, FEEDBACK_FUNCTION, function(self, outcome)
+        local component = self:get()
+        if own_jumping and component:GetAddress() == own_jumping then feedback[#feedback + 1] = outcome:get() end
+    end)
+    return ok
+end
+local hooked = false
+local hook_tried_at = -100
+
+-- A line of text at the top of the screen, built from the engine's widgets.
+local function screen_hud()
+    local function construct(class, outer)
+        local object = StaticConstructObject(StaticFindObject(class), outer)
+        if not valid(object) then error("no " .. class, 0) end
+        return object
+    end
+    local widget = construct("/Script/UMG.UserWidget", UEHelpers.GetGameInstance())
+    local tree = construct("/Script/UMG.WidgetTree", widget)
+    widget.WidgetTree = tree
+    local canvas = construct("/Script/UMG.CanvasPanel", tree)
+    tree.RootWidget = canvas
+    local block = construct("/Script/UMG.TextBlock", canvas)
+    local slot = canvas:AddChildToCanvas(block)
+    slot:SetAutoSize(true)
+    slot:SetAnchors({ Minimum = { X = 0.5, Y = 0 }, Maximum = { X = 0.5, Y = 0 } })
+    slot:SetAlignment({ X = 0.5, Y = 0 })
+    slot:SetPosition({ X = 0, Y = 110 })
+    block:SetJustification(1) -- centred
+    try("the shadow of the text", function()
+        block:SetShadowOffset({ X = 2, Y = 2 })
+        block:SetShadowColorAndOpacity({ R = 0, G = 0, B = 0, A = 0.85 })
+    end)
+    try("the size of the text", function()
+        local font = block.Font
+        font.Size = 30
+        block:SetFont(font)
+    end)
+    widget:SetVisibility(3) -- shown, and the mouse goes through it
+    widget:AddToViewport(50)
+    return { widget = widget, block = block, text = "" }
+end
+
+local function world_hud()
+    local actor = spawn_label(built.world, { x = 0, y = 0, z = -100000, yaw = 0 }, "", 34)
+    if not valid(actor) then error("no text actor", 0) end
+    return { actor = actor, text = "" }
+end
+
+local function update_hud(subject, now)
+    local text
+    if message and not message.until_time then message.until_time = now + (message.seconds or 6) end
+    if message and now < message.until_time then
+        text = message.text
+    elseif run then
+        -- Tenths, so that the text changes ten times a second, not on every look.
+        local seconds = math.floor((now - run.started) * 10) / 10
+        text = string.format("%d/%d   %d:%04.1f   %d faults", run.next - 1, #course.obstacles, math.floor(seconds / 60), seconds % 60, jump_faults())
+    else
+        message = nil
+        text = ""
+    end
+    if hud_mode == "off" then return remove_hud() end
+
+    if hud and not (valid(hud.widget) or valid(hud.actor)) then hud = nil end -- gone with the map
+    if hud and (hud.widget ~= nil) ~= (hud_mode == "screen") then remove_hud() end
+    if not hud then
+        if text == "" then return end
+        if hud_mode == "screen" then
+            local ok, result = pcall(screen_hud)
+            if ok then
+                hud = result
+            else
+                log("The text can't be put on the screen, it is shown over the horse instead: " .. tostring(result))
+                hud_mode = "world"
+            end
+        end
+        hud = hud or world_hud()
+    end
+
+    if text ~= hud.text then
+        if hud.block then hud.block:SetText(make_text(text)) else hud.actor.TextRender:K2_SetText(make_text(text)) end
+        hud.text = text
+    end
+    if not hud.actor or text == "" then return end
+    -- Over the horse and moving with it, turned to the camera.
+    local address = subject:GetAddress()
+    if hud.attached ~= address then
+        hud.actor:K2_AttachToActor(subject, UEHelpers.FindOrAddFName("None"), 2, 1, 1, false)
+        hud.actor:K2_SetActorRelativeLocation({ X = 0, Y = 0, Z = 240 }, false, {}, true)
+        hud.attached = address
+    end
+    local location = subject:K2_GetActorLocation()
+    local camera = get_controller().PlayerCameraManager:GetCameraLocation()
+    local yaw = math.deg(math.atan(camera.Y - location.Y, camera.X - location.X))
+    hud.actor:K2_SetActorRotation({ Pitch = 0, Yaw = yaw, Roll = 0 }, true)
+end
+
+local board_tick, rebuild -- further down
+
+local function tick()
+    board_tick()
+    if not built then return rebuild() end
+    if not valid(built.world) or not valid(built.actors[1]) then
+        -- The map was left: what stood in it is gone with it.
+        remove_hud()
+        built, run, last = nil, nil, nil
+        return log("The course is gone with the map. It is built again when you are back at the arena.")
+    end
+    local subject, riding, mount = get_subject()
+    if not subject then
+        last = nil
+        return
+    end
+    local now = game_time(built.world)
+    local location = subject:K2_GetActorLocation()
+    local x, y = location.X, location.Y
+
+    if not hooked and now - hook_tried_at > 5 then
+        hook_tried_at = now
+        hooked = hook_feedback()
+    end
+
+    -- The jump the horse is in, and how the game rated it.
+    local jumping = false
+    own_jumping = nil
+    if riding then
+        local component = mount.JumpingComponent
+        if valid(component) then
+            own_jumping = component:GetAddress()
+            jumping = try("IsJumping", function() return mount.MountMovementComponent:IsJumping() end) or false
+            if jumping then
+                if now - airborne_at > 0.5 then jump_outcome = 0 end -- a new jump
+                airborne_at = now
+                local outcome = try("TargetJump", function() return component.TargetJump.Outcome end) or 0
+                if outcome >= BAD then jump_outcome = outcome end
+            end
+        end
+    end
+    local refused = false
+    for _, outcome in ipairs(feedback) do
+        if outcome == SOFT_REFUSAL or outcome == HARD_REFUSAL then refused = true end
+        if outcome >= BAD then jump_outcome = outcome end
+    end
+    feedback = {}
+
+    if run and refused and now - run.refused_at > 3 then
+        run.refused_at = now
+        run.refusals = run.refusals + 1
+        if run.refusals >= course.rules.refusals_to_eliminate then
+            end_run(now, "eliminated", now - run.started)
+        else
+            say(string.format("Refusal   +%d", course.rules.refusal), 3, now)
+        end
+    end
+    if run and now - run.started > course.rules.time_allowed * 2 then
+        end_run(now, "eliminated", now - run.started)
+    end
+
+    -- What was crossed since the last tick. A way of more than 20 m is a teleport.
+    if last and (x - last.x) ^ 2 + (y - last.y) ^ 2 < 2000 ^ 2 then
+        local function crossed(line, margin)
+            local direction, fraction = crossing(line, last.x, last.y, x, y, margin)
+            if not direction then return nil end
+            return direction, last.time + (now - last.time) * fraction
+        end
+
+        local direction, at = crossed(built.start, 0)
+        if direction == 1 and riding and (not run or run.next == 1) then
+            run = { started = at, next = 1, knockdowns = 0, refusals = 0, refused_at = -100 }
+            message = nil
+            log("The round has started.")
+        end
+
+        if run then
+            for index, obstacle in ipairs(built.obstacles) do
+                direction = crossed(obstacle.line, 30)
+                if direction and index == run.next and (direction == 1 or obstacle.both) then
+                    run.next = run.next + 1
+                    if now - airborne_at > 0.3 then
+                        -- Through the rails on the ground.
+                        run.knockdowns = run.knockdowns + 1
+                        say(string.format("Obstacle %d not jumped   +%d", index, course.rules.knockdown), 3, now)
+                    elseif jump_outcome == BAD then
+                        run.knockdowns = run.knockdowns + 1
+                        knock_rail(obstacle, mount)
+                        say(string.format("Knockdown   +%d", course.rules.knockdown), 3, now)
+                    else
+                        log(string.format("Obstacle %d is clear.", index))
+                    end
+                elseif direction and index > run.next then
+                    say(string.format("Off course: obstacle %d is next", run.next), 3, now)
+                end
+            end
+        end
+
+        if run then
+            direction, at = crossed(built.finish, 0)
+            if direction == 1 then
+                if run.next > #course.obstacles then
+                    end_run(now, "finished", at - run.started)
+                else
+                    say(string.format("Obstacle %d is still to jump", run.next), 3, now)
+                end
+            end
+        end
+    end
+    last = { x = x, y = y, time = now }
+
+    try("the text over the horse", function() update_hud(subject, now) end)
+end
+
+local function safe_tick()
+    local ok, problem = pcall(tick)
+    if not ok then log_once("The game can't be called as expected, it was probably updated: " .. tostring(problem)) end
+end
+
+---------------------------------------------------------------------------
+-- The console
+---------------------------------------------------------------------------
+
+local function show()
+    if not course then return false, "no course is chosen: that is done at the race board at the arena" end
+    run, last = nil, nil
+    return build_course(anchor)
+end
+
+-- The courses in the courses folder of the mod, by the names they were given
+-- in the designer: { name = of the file, title = of the course }.
+local function list_courses()
+    local names = {}
+    -- UE4SS lists the folders of the game; the one of the mod is found in there.
+    pcall(function()
+        local directory = IterateGameDirectories().Game.Binaries
+        for part in folder:match("[/\\]Binaries[/\\](.*)$"):gmatch("[^/\\]+") do directory = directory[part] end
+        for _, file in pairs(directory.courses.__files) do names[#names + 1] = file.__name end
+    end)
+    if #names == 0 then
+        -- Not listed, as when the folder is a link: asked from Windows.
+        pcall(function()
+            local listing = io.popen('dir /b "' .. folder:gsub("/", "\\") .. '\\courses\\*.json" 2>nul')
+            for line in listing:lines() do names[#names + 1] = line end
+            listing:close()
+        end)
+    end
+    local courses = {}
+    for _, file_name in ipairs(names) do
+        local name = file_name:match("^([%w_%-]+)%.json$")
+        local ok, result = pcall(read_course, name)
+        if ok then
+            courses[#courses + 1] = { name = name, title = result.title }
+        elseif name then
+            log_once(file_name .. " is no course: " .. tostring(result))
+        end
+        if #courses == 40 then break end
+    end
+    table.sort(courses, function(a, b) return a.title:lower() < b.title:lower() end)
+    return courses
+end
+
+-- The rectangle through four corners in any order: its middle, the heading of
+-- its long side that is nearest to `toward`, and its size in metres.
+local function fit_arena(points, toward)
+    local cx, cy, cz = 0, 0, 0
+    for _, point in ipairs(points) do cx, cy, cz = cx + point.x / 4, cy + point.y / 4, cz + point.z / 4 end
+    table.sort(points, function(a, b) return math.atan(a.y - cy, a.x - cx) < math.atan(b.y - cy, b.x - cx) end)
+    local sides = {}
+    for index = 1, 4 do
+        local from, to = points[index], points[index % 4 + 1]
+        sides[index] = { x = to.x - from.x, y = to.y - from.y }
+        sides[index].length = math.sqrt(sides[index].x ^ 2 + sides[index].y ^ 2)
+    end
+    local first = (sides[1].length + sides[3].length) / 2
+    local second = (sides[2].length + sides[4].length) / 2
+    local a, b = sides[1], sides[3]
+    if second > first then a, b = sides[2], sides[4] end
+    local yaw = math.deg(math.atan(a.y - b.y, a.x - b.x)) -- opposite sides run against each other
+    if math.cos(math.rad(yaw - toward)) < 0 then yaw = yaw + 180 end
+    yaw = (yaw + 180) % 360 - 180
+    return { x = cx, y = cy, z = cz, yaw = yaw }, { width = math.min(first, second) / 100, length = math.max(first, second) / 100 }
+end
+
+-- What of the course stands outside of the measured arena, as a sentence.
+local function outside_arena()
+    if not arena or not course then return nil end
+    local names = {}
+    local function check(name, item)
+        local reach = item.width / 2
+        if math.abs(item.x) + reach > arena.width / 2 or math.abs(item.y) + reach > arena.length / 2 then names[#names + 1] = name end
+    end
+    for index, obstacle in ipairs(course.obstacles) do check("obstacle " .. index, obstacle) end
+    check("the start", course.start)
+    check("the finish", course.finish)
+    if #names == 0 then return nil end
+    return string.format("Outside of the arena or at its edge (%.1f x %.1f m): %s.", arena.width, arena.length, table.concat(names, ", "))
+end
+
+local function load_course(name)
+    local ok, result = pcall(read_course, name)
+    if not ok then return false, tostring(result) end
+    course = result
+    course_name = name
+    save_settings()
+    return show()
+end
+
+-- Takes the course away, and doesn't bring it back.
+local function drop_course()
+    clear_course()
+    course, course_name, run = nil, nil, nil
+    save_settings()
+end
+
+-- The course of the last time is built when the player is at the arena: after
+-- the start of the game, and when the map was left in between.
+local rebuild_tried = -100
+rebuild = function()
+    if not course or course.temporary or os.clock() - rebuild_tried < 5 then return end
+    rebuild_tried = os.clock()
+    local subject = get_subject()
+    if not subject then return end
+    local location = subject:K2_GetActorLocation()
+    if math.abs(location.X - anchor.x) > 30000 or math.abs(location.Y - anchor.y) > 30000 then return end
+    local ok, problem = show()
+    if not ok then log_once("The course can't be built: " .. tostring(problem)) end
+end
+
+---------------------------------------------------------------------------
+-- The board: where a course is chosen
+--
+-- The race board next to the arena gets a second point to interact with, on
+-- its right. It is an actor of the game's own board whose board isn't shown:
+-- it brings the game's prompt and the functions of the game that say when it
+-- was used. The list of courses is the game's own message box, with the
+-- game's own buttons in the place of the message.
+---------------------------------------------------------------------------
+
+local BOARD_ASSET = "/Game/Blueprints/Races/BP_RaceStartBoard"
+local BOARD_FUNCTIONS = BOARD_ASSET .. ".BP_RaceStartBoard_C:"
+local POPUP_ASSET = "/Game/UserInterface/Widgets/General/WBP_Warning_Popup"
+local POPUP_CLOSED = POPUP_ASSET .. ".WBP_Warning_Popup_C:BP_OnDeactivated"
+local BUTTON_ASSET = "/Game/UserInterface/Widgets/General/WBP_General_Button"
+local BUTTON_CLICKED = BUTTON_ASSET .. ".WBP_General_Button_C:BndEvt__WBP_General_Button_GeneralButton_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature"
+local BOARD_RANGE = 30000 -- cm around the middle of the arena
+-- Where the point is on the board, in its own axes: the game's own point is
+-- at X = -40, on the left for who stands in front of it.
+local POINT_PLACE = { X = 95.0, Y = 5.0, Z = 110.0 }
+local CLOSE_COLOUR = { R = 0.896, G = 0.855, B = 0.753, A = 1.0 } -- of the game's headers
+
+local point = nil        -- { actor, address, distance } the second point of the board
+local menu = nil         -- { popup, address, size_box, message, actions = { [address of a button] = function } }
+local menu_wanted = false
+local chosen = nil       -- the action of the button that was clicked
+local listening = {}     -- the functions of the game that are listened to
+local board_looked = -100
+
+local function listen(path, callback)
+    if listening[path] then return true end
+    local ok, problem = pcall(RegisterHook, path, callback)
+    if ok then
+        listening[path] = true
+    else
+        log_once("The game's " .. path:match("[^:]+$") .. " can't be listened to: " .. tostring(problem))
+    end
+    return ok
+end
+
+-- Whether what a function of the game was called on is the object at `address`.
+local function is_object(parameter, address)
+    local ok, object = pcall(function() return parameter:get() end)
+    return ok and address ~= nil and valid(object) and object:GetAddress() == address
+end
+
+-- The race board that is nearest to the middle of the arena.
+local function find_board()
+    local boards = FindAllOf("BP_RaceStartBoard_C")
+    local best, best_distance
+    for _, board in ipairs(boards or {}) do
+        if valid(board) and not (point and board:GetAddress() == point.address) then
+            local location = board:K2_GetActorLocation()
+            local distance = math.sqrt((location.X - anchor.x) ^ 2 + (location.Y - anchor.y) ^ 2)
+            if distance < BOARD_RANGE and (not best or distance < best_distance) then best, best_distance = board, distance end
+        end
+    end
+    return best, best_distance
+end
+
+local function spawn_point(board, distance)
+    local world = UEHelpers.GetWorld()
+    local class = load_class(BOARD_ASSET)
+    if not valid(world) or not class then return end
+    local location, rotation = board:K2_GetActorLocation(), board:K2_GetActorRotation()
+    local actor = world:SpawnActor(class, { X = location.X, Y = location.Y, Z = location.Z },
+        { Pitch = rotation.Pitch, Yaw = rotation.Yaw, Roll = rotation.Roll })
+    if not valid(actor) then return log_once("The point at the race board can't be put into the world.") end
+    point = { actor = actor, address = actor:GetAddress(), distance = distance }
+    try("the size of the board", function() actor:SetActorScale3D(board:GetActorScale3D()) end)
+    -- Only the point is wanted: no second board to see or to walk into.
+    try("hiding the second board", function()
+        actor.SM_InformationBoard_Races_A:SetVisibility(false, false)
+        actor.SM_InformationBoard_Races_A:SetCollisionEnabled(0)
+        actor.BlockHorse:SetCollisionEnabled(0)
+    end)
+    try("the place of the point", function()
+        actor.Interactable:K2_SetRelativeLocation(POINT_PLACE, false, {}, true)
+    end)
+    try("the name of the point", function()
+        actor.Interactable:SetInteractionNameText(make_text("Show jumping"))
+        actor.Interactable:SetInteractionActionText(make_text("Choose course"))
+    end)
+    log(string.format("The point to choose a course is at the race board %.0f m from the middle of the arena.", distance / 100))
+end
+
+-- Puts the message box back as the game expects it: it uses it again.
+local function restore_menu()
+    local closed = menu
+    menu = nil
+    if not closed then return end
+    try("restoring the message box", function()
+        closed.size_box:SetContent(closed.message)
+        closed.size_box:ClearMaxDesiredHeight()
+        closed.popup.Button_OK:SetVisibility(0)
+    end)
+end
+
+local function open_menu()
+    if menu and valid(menu.popup) then return end
+    menu = nil
+    local layout = FindFirstOf("WBP_OverallUILayout_C")
+    local popup_class, button_class = load_class(POPUP_ASSET), load_class(BUTTON_ASSET)
+    local library = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+    if not valid(layout) or not popup_class or not button_class or not valid(library) then
+        error("the menus of the game aren't there", 0)
+    end
+    listen(BUTTON_CLICKED, function(button)
+        if not menu then return end
+        local ok, object = pcall(function() return button:get() end)
+        if ok and valid(object) then chosen = menu.actions[object:GetAddress()] or chosen end
+    end)
+    listen(POPUP_CLOSED, function(popup)
+        if menu and is_object(popup, menu.address) then restore_menu() end
+    end)
+
+    local popup = layout["Push Modal"](layout, popup_class)
+    if not valid(popup) then error("the game didn't open its message box", 0) end
+    local message = popup.Text_Message
+    menu = { popup = popup, address = popup:GetAddress(), message = message, size_box = message:GetParent(), actions = {} }
+    popup["Set Content"](popup, make_text("Show jumping"), make_text(""))
+    popup["Set Decline Button"](popup, make_text("Close"), CLOSE_COLOUR)
+    popup.Button_OK:SetVisibility(1) -- collapsed
+
+    local list = StaticConstructObject(StaticFindObject("/Script/UMG.ScrollBox"), popup.WidgetTree)
+    if not valid(list) then error("no list", 0) end
+    local controller = get_controller()
+    local function add(title, action)
+        local button = library:Create(UEHelpers.GetWorld(), button_class, controller)
+        if not valid(button) then return end
+        button["EXTERNAL Set Button Text"](button, make_text(title))
+        try("the width of a button", function() button.WidgetTree.RootWidget:SetWidthOverride(520) end)
+        local slot = list:AddChild(button)
+        try("the space between buttons", function() slot:SetPadding({ Left = 0, Top = 5, Right = 0, Bottom = 5 }) end)
+        menu.actions[button:GetAddress()] = action
+    end
+    local courses = list_courses()
+    for _, entry in ipairs(courses) do
+        local current = built and course and course.name == entry.name
+        add(entry.title .. (current and "  (built)" or ""), function()
+            local ok, problem = load_course(entry.name)
+            if ok then
+                say(course.title .. ": ride through the start", 6)
+                local warning = outside_arena()
+                if warning then log(warning) end
+            else
+                say("That course can't be built", 6)
+                log("That didn't work: " .. tostring(problem))
+            end
+        end)
+    end
+    if #courses == 0 then
+        popup["Set Message"](popup, make_text("There are no courses yet. Draw one in the designer and save it to the courses folder of the mod."))
+        return
+    end
+    if course then add("No course", drop_course) end
+    menu.size_box:SetContent(list)
+    try("the height of the list", function() menu.size_box:SetMaxDesiredHeight(420) end)
+end
+
+board_tick = function()
+    -- What was asked for from inside of a function of the game is done here.
+    if menu_wanted then
+        menu_wanted = false
+        local ok, problem = pcall(open_menu)
+        if not ok then
+            restore_menu()
+            log("The list of courses can't be shown: " .. tostring(problem))
+        end
+    end
+    if chosen then
+        local action = chosen
+        chosen = nil
+        local popup = menu and menu.popup
+        local ok, problem = pcall(action)
+        if not ok then log("That didn't work: " .. tostring(problem)) end
+        if valid(popup) then try("closing the list", function() popup:DeactivateWidget() end) end
+        restore_menu()
+    end
+
+    if os.clock() - board_looked < 1 then return end
+    board_looked = os.clock()
+    if point and not valid(point.actor) then point = nil end -- gone with the map
+    if point or not get_subject() then return end
+    local board, distance = find_board()
+    if not board then return end
+    -- The board says whether it can be used and that it was: both are listened to.
+    local can = listen(BOARD_FUNCTIONS .. "CanInteract", function(context)
+        -- A board without a race says no. What is returned here replaces that;
+        -- the parameters are the controller and who interacts, not the answer.
+        if point and is_object(context, point.address) then return true end
+    end)
+    local used = listen(BOARD_FUNCTIONS .. "OnClientInteraction", function(context)
+        if point and is_object(context, point.address) then menu_wanted = true end
+    end)
+    if can and used then spawn_point(board, distance) end
+end
+
+local function test_obstacle()
+    local subject = get_subject()
+    if not subject then return false, "there is no character yet" end
+    local feet = feet_of(subject)
+    course = {
+        name = "test", title = "Test", temporary = true, -- not built again by itself
+        start = { x = 0, y = 6, rotation = 0, width = GATE_WIDTH },
+        finish = { x = 0, y = 26, rotation = 0, width = GATE_WIDTH },
+        obstacles = { { type = "vertical", x = 0, y = 16, rotation = 0, width = 4, height = 1, both = false } },
+        rules = { time_allowed = 60, knockdown = 4, refusal = 4, refusals_to_eliminate = 3, time_fault_seconds = 4 },
+    }
+    run, last = nil, nil
+    return build_course(feet)
+end
+
+local function describe(output)
+    local function line(text)
+        output:Log(text)
+        log(text)
+    end
+    line(string.format("course: %s, anchor: %s, built: %s, feedback of jumps: %s", course and course.name or "none",
+        string.format("%.0f %.0f %.0f yaw %.1f", anchor.x, anchor.y, anchor.z, anchor.yaw),
+        built and (#built.actors .. " actors") or "no", hooked and "hooked" or "not hooked"))
+    line(string.format("board: %s, list of courses: %s", point and string.format("point at %.0f m from the arena", point.distance / 100) or "no point",
+        menu and "open" or "closed"))
+    local subject, riding, mount = get_subject()
+    if subject then
+        local feet = feet_of(subject)
+        line(string.format("you: %.0f %.0f %.0f yaw %.1f, riding: %s", feet.x, feet.y, feet.z, feet.yaw, tostring(riding)))
+    end
+    if riding then
+        try("describing the horse", function()
+            local component = mount.JumpingComponent
+            line(string.format("horse: obstacles nearby %d, jumping %s, outcome %d", component.NearbyObstacles:GetArrayNum(),
+                tostring(mount.MountMovementComponent:IsJumping()), component.TargetJump.Outcome))
+        end)
+    end
+    if built then
+        for index, obstacle in ipairs(built.obstacles) do
+            try("describing an obstacle", function()
+                local box = obstacle.actor.BoxJumpingObstacle
+                line(string.format("obstacle %d: hidden %s, enabled %s, splines %d", index, tostring(obstacle.actor.bHidden),
+                    tostring(box.bEnabled), box.Splines:GetArrayNum()))
+            end)
+        end
+    end
+end
+
+local HELP = {
+    "esj corner       in each of the four corners of the arena: measures it and puts the course in its middle",
+    "esj anchor       without measuring: the middle is where you stand, the drawing's top where you look",
+    "esj menu         the list of courses, as at the race board",
+    "esj reset        give up the round",
+    "esj test         one obstacle in front of you, without a course",
+    "esj hud screen | world | off   where time and faults are shown",
+    "esj debug        what the mod sees, also written to UE4SS.log",
+}
+
+RegisterConsoleCommandHandler("esj", function(_, parameters, output)
+    local command = parameters[1]
+    local ok, problem = true, nil
+    if command == "anchor" then
+        local subject = get_subject()
+        if subject then
+            anchor = feet_of(subject)
+            arena, corners = nil, {}
+            save_settings()
+            output:Log("The arena is set.")
+            if course then ok, problem = show() end
+        else
+            ok, problem = false, "there is no character yet"
+        end
+    elseif command == "corner" then
+        local subject = get_subject()
+        if not subject then
+            ok, problem = false, "there is no character yet"
+        elseif parameters[2] == "reset" then
+            corners = {}
+            output:Log("The corners are forgotten.")
+        else
+            corners[#corners + 1] = feet_of(subject)
+            if #corners < 4 then
+                output:Log(string.format("Corner %d of 4. Ride to the next one.", #corners))
+            else
+                anchor, arena = fit_arena(corners, corners[#corners].yaw)
+                corners = {}
+                save_settings()
+                local size = string.format("The arena is %.1f m wide and %.1f m long", arena.width, arena.length)
+                log(size .. ".")
+                output:Log(size .. ". The top of a drawing is the end you look at now.")
+                if course then ok, problem = show() end
+            end
+        end
+    elseif command == "menu" then
+        menu_wanted = true
+    elseif command == "reset" then
+        run = nil
+        message = nil
+    elseif command == "test" then
+        ok, problem = test_obstacle()
+    elseif command == "hud" then
+        local mode = parameters[2]
+        if mode == "screen" or mode == "world" or mode == "off" then
+            hud_mode = mode
+            save_settings()
+            message = { text = "Time and faults are shown here" } -- for a few seconds, see update_hud
+        else
+            ok, problem = false, "esj hud screen, esj hud world, or esj hud off"
+        end
+    elseif command == "debug" then
+        describe(output)
+    else
+        for _, text in ipairs(HELP) do output:Log(text) end
+    end
+    if not ok then
+        output:Log("That didn't work: " .. tostring(problem))
+        log("That didn't work: " .. tostring(problem))
+    elseif command == "corner" and arena then
+        local warning = outside_arena()
+        if warning then
+            output:Log(warning)
+            log(warning)
+        end
+    end
+    return true
+end)
+
+load_settings()
+if course_name then
+    local ok, result = pcall(read_course, course_name)
+    if ok then course = result else log("The last course can't be read: " .. tostring(result)) end
+end
+LoopInGameThreadWithDelay(30, safe_tick)
+log(string.format("Started. Course: %s.", course and course.name or "none"))

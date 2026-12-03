@@ -1,0 +1,11 @@
+# Written by the mod in the game, copied back for inspection
+/results/
+
+# misc
+.idea
+.vscode
+.DS_Store
+AGENTS.md
+CLAUDE.md
+/tests/Binaries/Mods/EquinoxShowJumping/settings.txt
+/tests/Binaries/Mods/EquinoxShowJumping/results.csv

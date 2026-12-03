@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+env:
+  UE4SS_VERSION: v4.0.0
+  UE4SS_SHA256: 251ad0d1381a241750e036f5918cbf2b5d7ec58ebc608cb2dd09d459d0c81e45
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v6
+
+      - name: Check the designer
+        run: node --check editor/editor.js
+
+      - name: Fetch UE4SS
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$UE4SS_VERSION" --repo UE4SS-RE/RE-UE4SS --pattern "UE4SS_${UE4SS_VERSION}.zip"
+          echo "$UE4SS_SHA256  UE4SS_${UE4SS_VERSION}.zip" | sha256sum --check
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          folder="equinox-show-jumping-${GITHUB_REF_NAME}"
+          win64="$folder/ThunderHorse/Binaries/Win64"
+          mod="$win64/ue4ss/Mods/EquinoxShowJumping"
+          mkdir -p "$win64"
+          unzip -q "UE4SS_${UE4SS_VERSION}.zip" -d "$win64"
+
+          # The hooks of UE4SS that the mod doesn't use are switched off: with
+          # all of them on, the game crashes in UE4SS while it loads its first map.
+          settings="$win64/ue4ss/UE4SS-settings.ini"
+          unused="InitGameState|LoadMap|CallFunctionByNameWithArguments|BeginPlay|EndPlay|LocalPlayerExec|AActorTick|GameViewportClientTick"
+          sed -i -E "s/^(Hook($unused)[[:space:]]*=[[:space:]]*)1/\10/" "$settings"
+          test "$(grep -cE "^Hook($unused)[[:space:]]*=[[:space:]]*0" "$settings")" -eq 8
+
+          # Of the mods UE4SS comes with, only the one that gives the game its
+          # console is left on.
+          list="$win64/ue4ss/Mods/mods.txt"
+          sed -i -E '/^ConsoleEnablerMod[[:space:]]*:/!s/^([A-Za-z_]+[[:space:]]*:[[:space:]]*)1/\10/' "$list"
+          test "$(grep -E '^[A-Za-z_]+[[:space:]]*:[[:space:]]*1' "$list" | cut -d' ' -f1)" = "ConsoleEnablerMod"
+
+          # The mod itself. enabled.txt is what makes UE4SS start it.
+          mkdir -p "$mod"
+          cp -r runtime/scripts courses "$mod"
+          touch "$mod/enabled.txt"
+
+          cp -r editor README.md LICENSE "$folder"
+          zip -r "$folder.zip" "$folder"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "equinox-show-jumping-${GITHUB_REF_NAME}.zip" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag

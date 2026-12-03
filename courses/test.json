@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "name": "My course",
+  "arena": {
+    "width": 35,
+    "length": 64
+  },
+  "start": {
+    "x": 7.5,
+    "y": -25,
+    "rotation": 0,
+    "width": 4
+  },
+  "finish": {
+    "x": 7,
+    "y": 28,
+    "rotation": 90,
+    "width": 4
+  },
+  "obstacles": [
+    {
+      "type": "vertical",
+      "x": 7.5,
+      "y": -15,
+      "rotation": 0,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": 0,
+      "y": -2.5,
+      "rotation": 270,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": -12.5,
+      "y": 7.5,
+      "rotation": 0,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": 0,
+      "y": 17.5,
+      "rotation": 90,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": 12.5,
+      "y": 10,
+      "rotation": 180,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": 12.5,
+      "y": 0,
+      "rotation": 180,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": -2.5,
+      "y": -12.5,
+      "rotation": 225,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": -12.5,
+      "y": -5,
+      "rotation": 0,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": -12.5,
+      "y": 7.5,
+      "rotation": 0,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    },
+    {
+      "type": "vertical",
+      "x": -12.5,
+      "y": 20,
+      "rotation": 0,
+      "width": 4,
+      "height": 1,
+      "direction": "forward"
+    }
+  ],
+  "rules": {
+    "timeAllowed": 90,
+    "knockdownFaults": 4,
+    "refusalFaults": 4,
+    "refusalsToEliminate": 3,
+    "timeFaultSeconds": 4
+  }
+}
