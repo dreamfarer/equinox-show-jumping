@@ -47,10 +47,14 @@ jobs:
           test "$(grep -cE "^Hook($unused)[[:space:]]*=[[:space:]]*0" "$settings")" -eq 8
 
           # Of the mods UE4SS comes with, only the one that gives the game its
-          # console is left on.
-          list="$win64/ue4ss/Mods/mods.txt"
-          sed -i -E '/^ConsoleEnablerMod[[:space:]]*:/!s/^([A-Za-z_]+[[:space:]]*:[[:space:]]*)1/\10/' "$list"
-          test "$(grep -E '^[A-Za-z_]+[[:space:]]*:[[:space:]]*1' "$list" | cut -d' ' -f1)" = "ConsoleEnablerMod"
+          # console is kept, with the library the mods share. The others
+          # aren't used and are taken out.
+          mods="$win64/ue4ss/Mods"
+          test -d "$mods/ConsoleEnablerMod"
+          test -f "$mods/shared/UEHelpers/UEHelpers.lua"
+          test -f "$mods/mods.txt"
+          find "$mods" -mindepth 1 -maxdepth 1 ! -name ConsoleEnablerMod ! -name shared -exec rm -r {} +
+          printf 'ConsoleEnablerMod : 1\n' > "$mods/mods.txt"
 
           # The mod itself. enabled.txt is what makes UE4SS start it.
           mkdir -p "$mod"
