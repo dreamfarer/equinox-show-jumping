@@ -24,4 +24,6 @@ Have feedback, found a bug, have a feature request, or need help? Open an [issue
 
 ## Acknowledgements
 
-This project wouldn't be possible without [Blue Scarab Entertainment](https://www.bluescarab.se/), the studio behind _Equinox: Homecoming_, and the people behind [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS).
+This project wouldn't be possible without [Blue Scarab Entertainment](https://www.bluescarab.se/), the studio behind _Equinox: Homecoming_, and the people behind [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) modding API.
+
+- **[LupinchenBrause](https://github.com/LupinchenBrause)**: Crafted the *Number 1* course.
