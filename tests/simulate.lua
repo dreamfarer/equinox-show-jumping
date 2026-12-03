@@ -1,8 +1,7 @@
 -- Rides a course without the game: the functions of UE4SS and the objects of
 -- the game are replaced by stand-ins, then main.lua is run as the game would.
 --
---   lua tests/simulate.lua                        from the root of the repository, Lua 5.4
---   lua -e "SCREEN = true" tests/simulate.lua     with the text on the screen
+--   lua tests/simulate.lua     from the root of the repository, Lua 5.4
 
 package.path = "runtime/scripts/?.lua;tests/?.lua;" .. package.path
 
@@ -38,7 +37,42 @@ local horse = object({
 })
 local controller = object({
     OwnedMountCharacter = horse,
-    PlayerCameraManager = object({ GetCameraLocation = function() return { X = -500, Y = 0, Z = 300 } end }),
+})
+
+-- The game's display of a race: every part of it takes what it is given and
+-- remembers it.
+local function part()
+    return object({
+        SetText = function(self, text) self.text = text end,
+        SetVisibility = function(self, visibility) self.visibility = visibility end,
+        SetRenderOpacity = function(self, opacity) self.opacity = opacity end,
+        SetRenderTransform = function() end,
+    })
+end
+local function race_display()
+    local widget = object({
+        IsShowingExitPopup = false, results = {}, played = 0,
+        ["Show Exit Popup"] = function(self) self.IsShowingExitPopup = true end,
+        ["On Race Results"] = function(self, failed) self.results[#self.results + 1] = failed end,
+        PlayAnimation = function(self, animation) self.played = self.played + 1 end,
+        StopAnimation = function() end,
+    })
+    return setmetatable(widget, { __index = function(self, key)
+        rawset(self, key, part())
+        return rawget(self, key)
+    end })
+end
+-- The race component of the controller, which opens and closes the display.
+local race_component = object({
+    opened = 0, closed = 0,
+    ["Open Race HUD"] = function(self, race)
+        self.opened = self.opened + 1
+        if not self["Race HUD Widget Ref"] then self["Race HUD Widget Ref"] = race_display() end
+    end,
+    ["Close Race HUD"] = function(self)
+        self.closed = self.closed + 1
+        self["Race HUD Widget Ref"] = nil
+    end,
 })
 
 local function actor(class, location, rotation)
@@ -58,8 +92,10 @@ local function actor(class, location, rotation)
         SetActorScale3D = function(self, scale) self.scale = scale end,
         ShowObjective = function() end, SetActorHiddenInGame = function() end, SetActorEnableCollision = function() end,
         K2_DestroyActor = function(self) self.IsValid = function() return false end end,
-        K2_AttachToActor = function(self, parent) self.parent = parent end,
-        K2_SetActorRelativeLocation = function() end, K2_SetActorRotation = function() end,
+        -- Of an objective of a race: the arrow over it.
+        ArrowPivot = object({ SetRelativeScale3D = function(self, scale) self.scale = scale end }),
+        OnSetAsCurrent = function(self) self.arrow = true end,
+        ["Reset the Objective"] = function(self) self.arrow = false end,
         ProcessJumpingFeedback = function(self) self.knocked = true end,
         BoxJumpingObstacle = object({ ForceUpdateSplines = function() end, Splines = array(4) }),
         TopRail = object({ IsSimulatingPhysics = function() return false end }),
@@ -111,43 +147,39 @@ local library = object({ Create = function()
     buttons[#buttons + 1] = button
     return button
 end })
+-- The game's way to write a time, with the text in a table as UE4SS gives it.
+local time_library = object({ ["Format Time Long"] = function(_, seconds, _, out)
+    local whole = math.floor(seconds + 1e-6)
+    local text = string.format("%02d:%02d:%03d", whole // 60, whole % 60, math.floor((seconds - whole) * 1000 + 0.5))
+    out.Text = { ToString = function() return text end }
+end })
 function StaticFindObject(path)
     if path:find("WidgetBlueprintLibrary", 1, true) then return library end
-    return object({ path = path })
+    if path:find("Default__BFL_UserInterface_C", 1, true) then return time_library end
+    return object({ path = path, ForEachFunction = function() end })
 end
 function LoadAsset() end
 function IterateGameDirectories() -- as UE4SS lists the folders of the game
     local files = { { __name = "straight.json" }, { __name = "first.json" }, { __name = "notes.txt" } }
     return { Game = { Binaries = { Mods = { EquinoxShowJumping = { courses = { __files = files } } } } } }
 end
--- With SCREEN set before this file runs, the engine's widgets are there:
--- stand-ins that take every call and remember the text they were given.
-local screen_text = nil
 function StaticConstructObject(class)
     if class.path:find("ScrollBox", 1, true) then
         list = object({ AddChild = function() return object({ SetPadding = function() end }) end })
         return list
     end
-    return nil -- no widgets: the text is shown over the horse
-end
-if SCREEN then
-    local without_widgets = StaticConstructObject
-    function StaticConstructObject(class)
-        if class.path:find("ScrollBox", 1, true) then return without_widgets(class) end
-        local widget
-        widget = object(setmetatable({ SetText = function(_, text) screen_text = text end }, { __index = function(_, key)
-            if key == "Font" then return {} end
-            return function() return widget end
-        end }))
-        return widget
-    end
+    return nil
 end
 local board = object({
     K2_GetActorLocation = function() return { X = 500, Y = 300, Z = 0 } end,
     K2_GetActorRotation = function() return { Pitch = 0, Yaw = 90, Roll = 0 } end,
     GetActorScale3D = function() return { X = 1, Y = 1, Z = 1 } end,
 })
-function FindFirstOf(name) return name == "WBP_OverallUILayout_C" and layout or controller end
+function FindFirstOf(name)
+    if name == "WBP_OverallUILayout_C" then return layout end
+    if name == "AC_ControllerRace_C" then return race_component end
+    return controller
+end
 function FindAllOf(name) return name == "BP_RaceStartBoard_C" and { board } or nil end
 package.loaded.UEHelpers = {
     GetWorld = function() return world end,
@@ -236,12 +268,47 @@ expect(#spawned == 3 + 3 + 2 + 2, "nothing is said when a course is chosen: 3 ob
 expect(spawned[1].location.X == 1500 and spawned[1].location.Z == 0, "the first obstacle stands 15 m up the drawing, on the ground")
 expect(math.abs(spawned[1].scale.Z - 1.2) < 1e-9, "an obstacle of 1.2 m is scaled")
 
+-- What is next has the game's arrow over it; a round is shown in the game's
+-- display of a race, which the race component of the controller opens.
+local COLLAPSED, HIDDEN, NO_HIT, SELF_NO_HIT = 1, 2, 3, 4 -- ESlateVisibility; 0 is visible
+local obstacles = { spawned[1], spawned[3], spawned[5] }
+local start_gate, finish_line
+for _, item in ipairs(spawned) do
+    if item.class.path:find("BP_RaceGate_C", 1, true) then start_gate = item end
+    if item.class.path:find("BP_RaceFinishLine_C", 1, true) then finish_line = item end
+end
+local function marked() -- the one objective with the arrow over it, false for several
+    local found, count = nil, 0
+    for _, item in ipairs(spawned) do
+        if item.arrow then found, count = item, count + 1 end
+    end
+    if count > 1 then return false end
+    return found
+end
+local function shown() return race_component["Race HUD Widget Ref"] end
+local function press_leave()
+    hook("InpActEvt_IA_UI_RaceExit_K2Node_EnhancedInputActionEvent_1")(parameter(race_component))
+    loop()
+end
+expect(math.abs(obstacles[1].ArrowPivot.scale.Z - 1 / 1.2) < 1e-9, "the arrow of a scaled obstacle keeps its shape")
+
 -- A clear round in 8 seconds.
 ride(0, 0, 0.1)
-ride(0, 14, 2.8)
+expect(marked() == nil and not shown(), "before a round, there is no arrow and no display")
+ride(0, 10, 2.0)
+expect(marked() == obstacles[1], "after the start, the game's arrow is over the first obstacle")
+local hud = shown()
+expect(hud and race_component.opened == 1, "at the start, the game's display of a race is opened")
+ride(0, 14, 0.8)
 jumping, outcome = true, 4
 ride(0, 16, 0.4)
 jumping = false
+expect(shown() == hud, "it stays over the obstacles")
+expect(hud.Text_RaceName.text == "Straight" and hud.Panel_RaceTimer.visibility == NO_HIT, "it shows the name of the course and the timer")
+expect(hud.Box_Exit.visibility == SELF_NO_HIT and hud.Box_Reset.visibility == HIDDEN, "it offers the key to leave, not the one to start again")
+expect(hud.Text_RaceTime.text:match("^00:02:%d%d%d$"), "the time of the round runs on it as the game writes it, not: " .. tostring(hud.Text_RaceTime.text))
+expect(hud.played == 0 and hud.Panel_GateTime.visibility == nil, "a clear obstacle shows no banner and no time")
+expect(marked() == obstacles[2], "the arrow moves on to the second obstacle")
 ride(0, 24, 1.6)
 jumping, outcome = true, 5
 ride(0, 26, 0.4)
@@ -250,35 +317,39 @@ ride(0, 34, 1.6)
 jumping, outcome = true, 4
 ride(0, 36, 0.4)
 jumping = false
+expect(marked() == nil and not start_gate.arrow and not finish_line.arrow, "after the last obstacle, there is no arrow: the finish has none")
 ride(0, 46, 2.0)
-local text_over_horse
-for _, item in ipairs(spawned) do if item.parent == horse then text_over_horse = item end end
-if SCREEN then
-    expect(not text_over_horse and screen_text:find("CLEAR ROUND", 1, true), "the result is shown on the screen")
-else
-    expect(text_over_horse and text_over_horse.TextRender.text:find("CLEAR ROUND", 1, true), "without widgets, the result is shown over the horse")
-end
 local result = last_result()
 expect(result:find(",straight,finished,8.00,0,0,0,0,0", 1, true), "a clear round in 8.00 s, not: " .. result)
+expect(shown() == hud and hud.Panel_RaceTimer.visibility == HIDDEN and hud.Text_RaceName.visibility == HIDDEN and #hud.results == 0, "at the finish, the display goes but for the result")
+expect(hud.Text_GateTime.text == "00:08:000" and hud.Text_GateTime.visibility == SELF_NO_HIT, "the result is the time of the round, not: " .. tostring(hud.Text_GateTime.text))
+expect(hud.Panel_Penalty.visibility == COLLAPSED and hud.Text_GateTimeDelta.text == "Clear round", "a clear round has no banner of a penalty")
 
 -- A knockdown, a refusal, an obstacle on the ground, and over the time allowed.
 ride(0, 0, 1)
 ride(0, 14, 3)
+expect(shown() ~= hud and race_component.closed == 1, "a new round has a new display")
 jumping, outcome = true, 3
 ride(0, 16, 0.4)
 jumping, outcome = false, 0
 expect(spawned[1].knocked, "the rail of the first obstacle falls")
+hud = shown()
+expect(hud and hud.Text_PenaltyTime.text == "Knockdown +4" and hud.Panel_Penalty.visibility == 0 and hud.played == 1, "a knockdown is shown in the game's banner of a penalty, which fades")
+expect(hud.Text_GateTime.visibility == COLLAPSED and hud.Text_GateTimeDelta.visibility == COLLAPSED, "the banner comes without the time at the obstacle")
 ride(0, 24, 2)
 feedback_hook({ get = function() return jumping_component end }, { get = function() return 2 end })
 ride(0, 20, 2)
+expect(hud.Text_PenaltyTime.text == "Refusal +4" and hud.played == 2, "a refusal is shown in the banner")
 ride(0, 24, 2)
 jumping, outcome = true, 4
 ride(0, 26, 0.4)
 jumping = false
 ride(0, 36, 3)
+expect(hud.Text_PenaltyTime.text == "Not jumped +4" and hud.played == 3, "an obstacle passed on the ground is shown in the banner")
 ride(0, 46, 10)
 result = last_result()
 expect(result:find(",finished,", 1, true) and result:find(",12,1,13,2,1", 1, true), "a knockdown, a refusal, an obstacle on the ground, and 1 fault for the time, not: " .. result)
+expect(hud.Text_PenaltyTime.text == "13 faults" and hud.Panel_Penalty.visibility == 0, "the faults of the round are in the banner under its time")
 
 -- The finish doesn't count before the last obstacle; three refusals eliminate.
 ride(0, 0, 1)
@@ -292,6 +363,27 @@ for _ = 1, 3 do
     ride(0, 50, 3.5)
 end
 expect(last_result():find(",eliminated,", 1, true), "three refusals eliminate")
+hud = shown()
+expect(hud and hud.Text_PenaltyTime.text == "Eliminated" and hud.Text_GateTime.visibility == COLLAPSED, "an elimination is in the banner, without a time")
+ride(0, 50, 11)
+expect(not shown(), "the result closes by itself")
+
+-- The key to leave a race: the first press asks, the second one leaves.
+result = last_result()
+press_leave()
+expect(not shown(), "without a display, the key does nothing")
+ride(0, 0, 2)
+ride(0, 14, 2.8)
+jumping, outcome = true, 4
+ride(0, 16, 0.4)
+jumping = false
+hud = shown()
+press_leave()
+expect(shown() == hud and hud.IsShowingExitPopup and marked() == obstacles[2], "the first press asks, and the round goes on")
+press_leave()
+expect(not shown() and marked() == nil, "the second press ends the round and closes the display")
+ride(0, 46, 6)
+expect(last_result() == result, "a round that was left has no result")
 
 -- The arena from its corners: 20 m wide (y of the world), 40 m long (x), its
 -- middle at 30 m, entered in no order, the last one looking down the long side.

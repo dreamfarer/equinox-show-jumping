@@ -8,8 +8,9 @@
 -- obstacle of the game, and the server doesn't need to know the obstacle.
 --
 -- A course is chosen at the race board next to the arena, which gets a second
--- point to interact with. `esj` in the console of the game measures the arena
--- and says what the mod sees, see HELP below.
+-- point to interact with. What is next has the game's arrow over it, and a
+-- round is shown in the game's own display of a race. `esj` in the console of
+-- the game measures the arena and says what the mod sees, see HELP below.
 
 local json = require("json")
 local UEHelpers = require("UEHelpers")
@@ -114,6 +115,25 @@ local function make_text(text)
     return UEHelpers.GetKismetTextLibrary():Conv_StringToText(text)
 end
 
+-- Listens to a function of the game: `callback` is called when the game calls it.
+local listening = {}
+local function listen(path, callback)
+    if listening[path] then return true end
+    local ok, problem = pcall(RegisterHook, path, callback)
+    if ok then
+        listening[path] = true
+    else
+        log_once("The game's " .. path:match("[^:]+$") .. " can't be listened to: " .. tostring(problem))
+    end
+    return ok
+end
+
+-- Whether what a function of the game was called on is the object at `address`.
+local function is_object(parameter, address)
+    local ok, object = pcall(function() return parameter:get() end)
+    return ok and address ~= nil and valid(object) and object:GetAddress() == address
+end
+
 ---------------------------------------------------------------------------
 -- Files of the mod: settings.txt, courses/, results.csv
 ---------------------------------------------------------------------------
@@ -126,9 +146,6 @@ local folder = debug.getinfo(1, "S").source:match("^@(.*)[/\\][^/\\]+[/\\][^/\\]
 -- size below. `esj corner` and `esj anchor` replace both.
 local anchor = { x = 25871.9, y = -13359.5, z = -3506.0, yaw = 120.0 }
 local course_name = nil
--- Where the state of the round is shown: "screen" as a line on the screen,
--- "world" as text over the horse, "off" not at all.
-local hud_mode = "screen"
 local arena = { width = 35.4, length = 64.4 } -- in metres; nil after `esj anchor`, which doesn't measure
 local corners = {}   -- the corners entered so far
 
@@ -144,7 +161,6 @@ local function load_settings()
     local x, y, z, yaw = tonumber(values.anchor_x), tonumber(values.anchor_y), tonumber(values.anchor_z), tonumber(values.anchor_yaw)
     if x and y and z and yaw then anchor = { x = x, y = y, z = z, yaw = yaw } end
     if values.course and values.course:match("^[%w_%-]+$") then course_name = values.course end
-    if values.hud == "world" or values.hud == "off" then hud_mode = values.hud end
     local width, length = tonumber(values.arena_width), tonumber(values.arena_length)
     if width and length and width > 0 and length > 0 then arena = { width = width, length = length } end
 end
@@ -154,7 +170,6 @@ local function save_settings()
     if not file then return log_once("settings.txt can't be written: nothing is remembered.") end
     file:write(string.format("anchor_x=%.1f\nanchor_y=%.1f\nanchor_z=%.1f\nanchor_yaw=%.2f\n", anchor.x, anchor.y, anchor.z, anchor.yaw))
     if course_name then file:write("course=", course_name, "\n") end
-    file:write("hud=", hud_mode, "\n")
     if arena then file:write(string.format("arena_width=%.1f\narena_length=%.1f\n", arena.width, arena.length)) end
     file:close()
 end
@@ -280,12 +295,187 @@ local function crossing(line, x0, y0, x1, y1, margin)
 end
 
 ---------------------------------------------------------------------------
+-- The display of a round
+--
+-- It is the game's own display of a race. The race component of the
+-- controller opens and closes it as for a race, here without one: that puts
+-- it on the screen, hides what the game hides in a race, and brings the key
+-- to leave a race. Without a race the display doesn't fill itself, so the mod
+-- sets what it shows: the name, the time, the banner of a penalty, the result.
+---------------------------------------------------------------------------
+
+local RACE_COMPONENT = "/Game/Blueprints/Components/AC_ControllerRace"
+local RACE_FUNCTIONS = RACE_COMPONENT .. ".AC_ControllerRace_C:"
+local LEAVE_KEY = "InpActEvt_IA_UI_RaceExit_" -- how the function for the key to leave a race begins
+local TIME_LIBRARY = "/Game/Blueprints/BFL_UserInterface"
+local VISIBLE, COLLAPSED, HIDDEN, NO_HIT, SELF_NO_HIT = 0, 1, 2, 3, 4 -- ESlateVisibility
+local RESULT_SECONDS = 10 -- a result stays this long
+
+local display = nil         -- { widget, time, final, close_at, asked } while the display is open
+local leave_pressed = false -- the key to leave was pressed since the last tick
+local display_taken = false -- a race of the game began while the display was open
+
+local function race_component()
+    local component = FindFirstOf("AC_ControllerRace_C")
+    return valid(component) and component or nil
+end
+
+-- Whether the player is in a race of the game: the display is the race's then.
+local function in_race()
+    local component = race_component()
+    return component ~= nil and valid(component.CurrentRace)
+end
+
+-- A time as the game writes it in a race: 00:00:000.
+local time_library = nil -- false once it couldn't be used
+local function time_text(seconds)
+    if time_library == nil then
+        time_library = try("the game's way to write a time", function()
+            load_class(TIME_LIBRARY)
+            local library = StaticFindObject(TIME_LIBRARY .. ".Default__BFL_UserInterface_C")
+            return valid(library) and library or false
+        end) or false
+    end
+    if time_library then
+        local text = try("writing a time as the game does", function()
+            local out = {}
+            time_library["Format Time Long"](time_library, seconds, UEHelpers.GetWorld(), out)
+            return out.Text:ToString()
+        end)
+        if type(text) == "string" and text ~= "" then return text end
+        time_library = false
+    end
+    local whole = math.floor(seconds)
+    return string.format("%02d:%02d:%03d", whole // 60, whole % 60, math.floor((seconds - whole) * 1000))
+end
+
+-- The function of the race component that the key to leave a race calls. The
+-- end of its name is given by the game's editor and may change.
+local leave_path = nil
+local function leave_function()
+    if leave_path then return leave_path end
+    local name
+    try("looking for the key to leave a race", function()
+        load_class(RACE_COMPONENT):ForEachFunction(function(candidate)
+            local candidate_name = candidate:GetFName():ToString()
+            if candidate_name:sub(1, #LEAVE_KEY) == LEAVE_KEY then name = candidate_name end
+        end)
+    end)
+    leave_path = RACE_FUNCTIONS .. (name or LEAVE_KEY .. "K2Node_EnhancedInputActionEvent_1")
+    return leave_path
+end
+
+local function close_display()
+    if not display then return end
+    display = nil
+    try("closing the game's display of a race", function()
+        local component = race_component()
+        if component and not valid(component.CurrentRace) then component["Close Race HUD"](component) end
+    end)
+end
+
+local function open_display(title)
+    if display and valid(display.widget) then return true end
+    display = nil
+    local opened = try("opening the game's display of a race", function()
+        local component = race_component()
+        if not component then error("the controller has no race component", 0) end
+        -- The game only acts on the key in a race of its own; here the mod does.
+        listen(leave_function(), function()
+            if display then leave_pressed = true end
+        end)
+        listen(RACE_FUNCTIONS .. "Open Race HUD", function(context, race)
+            -- The game doesn't open a second display. If a race of the game
+            -- begins now, this one is closed first: the race gets its own.
+            local ok, with_race = pcall(function() return valid(race:get()) end)
+            if not display or not ok or not with_race then return end
+            display, display_taken = nil, true
+            pcall(function()
+                local own = context:get()
+                own["Close Race HUD"](own)
+            end)
+        end)
+        component["Open Race HUD"](component, nil, nil)
+        local widget = component["Race HUD Widget Ref"]
+        if not valid(widget) then error("the game didn't open it", 0) end
+        display = { widget = widget }
+        return true
+    end)
+    if not opened then return false end
+    -- What the display shows of itself in a race (its `Display Core Elements`),
+    -- without the key to start again.
+    local widget = display.widget
+    try("the timer of the display", function()
+        widget.Border_Timer:SetVisibility(SELF_NO_HIT)
+        widget.Panel_RaceTimer:SetVisibility(NO_HIT)
+    end)
+    try("the key to leave on the display", function() widget.Box_Exit:SetVisibility(SELF_NO_HIT) end)
+    try("the key to start again on the display", function() widget.Box_Reset:SetVisibility(HIDDEN) end)
+    try("the name of the course on the display", function()
+        widget.Text_RaceName:SetText(make_text(title))
+        widget.Text_RaceName:SetVisibility(VISIBLE)
+    end)
+    return true
+end
+
+local function show_time(seconds)
+    if not display then return end
+    local text = time_text(seconds)
+    if text == display.time then return end
+    display.time = text
+    -- Setting the text also takes the display's own source of it away, which
+    -- is the timer of a race.
+    try("the time on the display", function() display.widget.Text_RaceTime:SetText(make_text(text)) end)
+end
+
+-- The game's banner of a penalty, without the time at the obstacle that the
+-- game shows over it. It fades by itself.
+local function show_penalty(text)
+    if not display then return end
+    local widget = display.widget
+    try("the banner of a penalty", function()
+        widget.Text_GateTime:SetVisibility(COLLAPSED)
+        widget.Text_GateTimeDelta:SetVisibility(COLLAPSED)
+        widget.Text_PenaltyTime:SetText(make_text(text))
+        widget.Panel_Penalty:SetVisibility(VISIBLE)
+        widget.Panel_GateTime:SetVisibility(SELF_NO_HIT)
+        widget:PlayAnimation(widget.GateTimerFade, 0.0, 1, 0, 1.0, false)
+    end)
+end
+
+-- The end of a round: the rest of the display goes, and where the banner of
+-- a penalty is, the time of the round is shown with `penalty` in the banner
+-- or `praise` under it. It stays until the display is closed.
+local function show_result(seconds, penalty, praise, failed, now)
+    if not display then return end
+    local widget = display.widget
+    display.final, display.close_at = seconds, now + RESULT_SECONDS
+    try("taking the timer off the display", function() widget.Panel_RaceTimer:SetVisibility(HIDDEN) end)
+    try("taking the name of the course off the display", function() widget.Text_RaceName:SetVisibility(HIDDEN) end)
+    local panel = try("the result on the display", function()
+        widget.Text_GateTime:SetText(make_text(time_text(seconds)))
+        widget.Text_GateTime:SetVisibility(failed and COLLAPSED or SELF_NO_HIT)
+        widget.Text_PenaltyTime:SetText(make_text(penalty or ""))
+        widget.Panel_Penalty:SetVisibility(penalty and VISIBLE or COLLAPSED)
+        widget.Text_GateTimeDelta:SetText(make_text(praise or ""))
+        widget.Text_GateTimeDelta:SetVisibility(praise and SELF_NO_HIT or COLLAPSED)
+        widget.Panel_GateTime:SetVisibility(SELF_NO_HIT)
+        return widget.Panel_GateTime
+    end)
+    -- A banner that is fading is stopped and put back as it was.
+    try("keeping the result on the display", function()
+        widget:StopAnimation(widget.GateTimerFade)
+        panel:SetRenderOpacity(1.0)
+        panel:SetRenderTransform({ Translation = { X = 0, Y = 0 }, Scale = { X = 1, Y = 1 }, Shear = { X = 0, Y = 0 }, Angle = 0 })
+    end)
+end
+
+---------------------------------------------------------------------------
 -- The course in the world
 ---------------------------------------------------------------------------
 
 local course = nil -- the course that was read
-local built = nil  -- what stands in the world: { world, actors, obstacles, start, finish }
-local hud = nil    -- what shows the state of the round: { widget, block, text } or { actor, text }
+local built = nil  -- what stands in the world: { world, actors, obstacles, start, finish, marked }
 
 local function spawn(world, class, place)
     return world:SpawnActor(class, { X = place.x, Y = place.y, Z = place.z }, { Pitch = 0, Yaw = place.yaw, Roll = 0 })
@@ -311,6 +501,14 @@ local function spawn_label(world, place, text, size)
     return actor
 end
 
+-- The game's arrow over an objective is scaled with it. This keeps it as the
+-- game shows it.
+local function keep_arrow(actor, scale)
+    try("the shape of the arrow", function()
+        actor.ArrowPivot:SetRelativeScale3D({ X = 1 / scale.X, Y = 1 / scale.Y, Z = 1 / scale.Z })
+    end)
+end
+
 local function spawn_obstacle(world, obstacle, place)
     local kind = OBSTACLES[obstacle.type]
     local class = load_class(kind.asset)
@@ -322,6 +520,7 @@ local function spawn_obstacle(world, obstacle, place)
     end
     local scale = { X = 1, Y = obstacle.width / kind.width, Z = obstacle.height / kind.height }
     actor:SetActorScale3D(scale)
+    keep_arrow(actor, scale)
     show_objective(actor)
     -- What makes it jumpable: the game looks for these components around the horse.
     try("the jumping component", function()
@@ -349,16 +548,8 @@ local function destroy(actor)
     pcall(function() actor:K2_DestroyActor() end)
 end
 
-local function remove_hud()
-    if hud then
-        destroy(hud.actor)
-        if valid(hud.widget) then pcall(function() hud.widget:RemoveFromParent() end) end
-    end
-    hud = nil
-end
-
 local function clear_course()
-    remove_hud()
+    close_display()
     if not built then return end
     for _, actor in ipairs(built.actors) do destroy(actor) end
     built = nil
@@ -406,7 +597,9 @@ local function build_course(origin)
         if class then
             local actor = keep(spawn(world, class, place))
             if valid(actor) then
-                actor:SetActorScale3D({ X = 1, Y = line.width / GATE_WIDTH, Z = 1 })
+                local scale = { X = 1, Y = line.width / GATE_WIDTH, Z = 1 }
+                actor:SetActorScale3D(scale)
+                keep_arrow(actor, scale)
                 show_objective(actor)
             end
         end
@@ -419,6 +612,20 @@ local function build_course(origin)
     return true
 end
 
+-- Puts the game's arrow of the objective that is next over `actor`, and takes
+-- it off the one that had it.
+local function mark(actor)
+    local before = built.marked
+    if before == actor then return end
+    built.marked = actor
+    if valid(before) then
+        try("taking the arrow off an objective", function() before["Reset the Objective"](before) end)
+    end
+    if valid(actor) then
+        try("the arrow over the next objective", function() actor:OnSetAsCurrent() end)
+    end
+end
+
 ---------------------------------------------------------------------------
 -- The round
 ---------------------------------------------------------------------------
@@ -429,20 +636,16 @@ local airborne_at = -100 -- when the horse was last in a jump
 local jump_outcome = 0   -- how the game rated the jump the horse is in
 local feedback = {}      -- outcomes the game reported since the last tick
 local own_jumping = nil  -- address of the jumping component of the own horse
-local message = nil      -- { text, until } shown instead of the state of the round
-
-local function say(text, seconds, now)
-    log(text)
-    -- Without a time, the seconds count from when it is first shown.
-    message = { text = text, until_time = now and now + (seconds or 4) or nil, seconds = seconds }
-end
-
-local function format_time(seconds)
-    return string.format("%d:%05.2f", math.floor(seconds / 60), seconds % 60)
-end
 
 local function jump_faults()
     return run.knockdowns * course.rules.knockdown + run.refusals * course.rules.refusal
+end
+
+-- A round is over without a result: given up, or left.
+local function give_up(reason)
+    if run then log(reason) end
+    run = nil
+    close_display()
 end
 
 local function end_run(now, outcome, time)
@@ -459,13 +662,49 @@ local function end_run(now, outcome, time)
     result.faults = result.jump_faults + result.time_faults
     run = nil
     save_result(course, result)
-    if outcome == "finished" then
-        say(string.format("%s   %s   %s", course.title, result.faults == 0 and "CLEAR ROUND" or (result.faults .. " faults"), format_time(time)), 20, now)
+    open_display(course.title)
+    if outcome ~= "finished" then
+        show_result(time, "Eliminated", nil, true, now)
+    elseif result.faults == 0 then
+        show_result(time, nil, "Clear round", false, now)
     else
-        say(course.title .. "   ELIMINATED", 12, now)
+        show_result(time, result.faults == 1 and "1 fault" or (result.faults .. " faults"), nil, false, now)
     end
     log(string.format("Result: %s, time %.2f s, %d knockdowns, %d refusals, %d time faults, %d faults.", outcome, time,
         result.knockdowns, result.refusals, result.time_faults, result.faults))
+end
+
+-- A penalty in the round: in the game's banner and in the log.
+local function penalty(reason, faults)
+    open_display(course.title)
+    show_penalty(string.format("%s +%d", reason, faults))
+    log(string.format("%s: %d faults.", reason, faults))
+end
+
+-- The key to leave a race, as in a race of the game: the first press asks,
+-- the second one leaves. After a round, it closes the result.
+local function leave()
+    if not display then return end
+    local widget = display.widget
+    if run then
+        local asking = try("the question to leave", function() return widget.IsShowingExitPopup end)
+        if asking == nil then asking = display.asked end -- can't be read: the second press leaves
+        if not asking and try("asking whether to leave", function()
+            widget["Show Exit Popup"](widget)
+            return true
+        end) then
+            display.asked = true
+            return
+        end
+    end
+    give_up("The round was left.")
+end
+
+-- The obstacle that is next in the round. The start and the finish have no
+-- arrow.
+local function next_objective()
+    local obstacle = run and built.obstacles[run.next]
+    return obstacle and obstacle.actor or nil
 end
 
 -- Lets the rail fall if the game didn't: it only does so when it still knows
@@ -489,94 +728,6 @@ end
 local hooked = false
 local hook_tried_at = -100
 
--- A line of text at the top of the screen, built from the engine's widgets.
-local function screen_hud()
-    local function construct(class, outer)
-        local object = StaticConstructObject(StaticFindObject(class), outer)
-        if not valid(object) then error("no " .. class, 0) end
-        return object
-    end
-    local widget = construct("/Script/UMG.UserWidget", UEHelpers.GetGameInstance())
-    local tree = construct("/Script/UMG.WidgetTree", widget)
-    widget.WidgetTree = tree
-    local canvas = construct("/Script/UMG.CanvasPanel", tree)
-    tree.RootWidget = canvas
-    local block = construct("/Script/UMG.TextBlock", canvas)
-    local slot = canvas:AddChildToCanvas(block)
-    slot:SetAutoSize(true)
-    slot:SetAnchors({ Minimum = { X = 0.5, Y = 0 }, Maximum = { X = 0.5, Y = 0 } })
-    slot:SetAlignment({ X = 0.5, Y = 0 })
-    slot:SetPosition({ X = 0, Y = 110 })
-    block:SetJustification(1) -- centred
-    try("the shadow of the text", function()
-        block:SetShadowOffset({ X = 2, Y = 2 })
-        block:SetShadowColorAndOpacity({ R = 0, G = 0, B = 0, A = 0.85 })
-    end)
-    try("the size of the text", function()
-        local font = block.Font
-        font.Size = 30
-        block:SetFont(font)
-    end)
-    widget:SetVisibility(3) -- shown, and the mouse goes through it
-    widget:AddToViewport(50)
-    return { widget = widget, block = block, text = "" }
-end
-
-local function world_hud()
-    local actor = spawn_label(built.world, { x = 0, y = 0, z = -100000, yaw = 0 }, "", 34)
-    if not valid(actor) then error("no text actor", 0) end
-    return { actor = actor, text = "" }
-end
-
-local function update_hud(subject, now)
-    local text
-    if message and not message.until_time then message.until_time = now + (message.seconds or 6) end
-    if message and now < message.until_time then
-        text = message.text
-    elseif run then
-        -- Tenths, so that the text changes ten times a second, not on every look.
-        local seconds = math.floor((now - run.started) * 10) / 10
-        text = string.format("%d/%d   %d:%04.1f   %d faults", run.next - 1, #course.obstacles, math.floor(seconds / 60), seconds % 60, jump_faults())
-    else
-        message = nil
-        text = ""
-    end
-    if hud_mode == "off" then return remove_hud() end
-
-    if hud and not (valid(hud.widget) or valid(hud.actor)) then hud = nil end -- gone with the map
-    if hud and (hud.widget ~= nil) ~= (hud_mode == "screen") then remove_hud() end
-    if not hud then
-        if text == "" then return end
-        if hud_mode == "screen" then
-            local ok, result = pcall(screen_hud)
-            if ok then
-                hud = result
-            else
-                log("The text can't be put on the screen, it is shown over the horse instead: " .. tostring(result))
-                hud_mode = "world"
-            end
-        end
-        hud = hud or world_hud()
-    end
-
-    if text ~= hud.text then
-        if hud.block then hud.block:SetText(make_text(text)) else hud.actor.TextRender:K2_SetText(make_text(text)) end
-        hud.text = text
-    end
-    if not hud.actor or text == "" then return end
-    -- Over the horse and moving with it, turned to the camera.
-    local address = subject:GetAddress()
-    if hud.attached ~= address then
-        hud.actor:K2_AttachToActor(subject, UEHelpers.FindOrAddFName("None"), 2, 1, 1, false)
-        hud.actor:K2_SetActorRelativeLocation({ X = 0, Y = 0, Z = 240 }, false, {}, true)
-        hud.attached = address
-    end
-    local location = subject:K2_GetActorLocation()
-    local camera = get_controller().PlayerCameraManager:GetCameraLocation()
-    local yaw = math.deg(math.atan(camera.Y - location.Y, camera.X - location.X))
-    hud.actor:K2_SetActorRotation({ Pitch = 0, Yaw = yaw, Roll = 0 }, true)
-end
-
 local board_tick, rebuild -- further down
 
 -- Whether this place of the world is outside of the measured arena. The arena
@@ -593,10 +744,11 @@ end
 
 local function tick()
     board_tick()
+    if display and not valid(display.widget) then close_display() end -- gone with the map
     if not built then return rebuild() end
     if not valid(built.world) or not valid(built.actors[1]) then
         -- The map was left: what stood in it is gone with it.
-        remove_hud()
+        close_display()
         built, run, last = nil, nil, nil
         return log("The course is gone with the map. It is built again when you are back at the arena.")
     end
@@ -612,6 +764,17 @@ local function tick()
     if not hooked and now - hook_tried_at > 5 then
         hook_tried_at = now
         hooked = hook_feedback()
+    end
+
+    -- What was asked for from inside of a function of the game is done here.
+    if display_taken then
+        display_taken = false
+        if run then log("A race of the game began: the round is over.") end
+        run = nil
+    end
+    if leave_pressed then
+        leave_pressed = false
+        leave()
     end
 
     -- The jump the horse is in, and how the game rated it.
@@ -643,17 +806,13 @@ local function tick()
         if run.refusals >= course.rules.refusals_to_eliminate then
             end_run(now, "eliminated", now - run.started)
         else
-            say(string.format("Refusal   +%d", course.rules.refusal), 3, now)
+            penalty("Refusal", course.rules.refusal)
         end
     end
     if run and now - run.started > course.rules.time_allowed * 2 then
         end_run(now, "eliminated", now - run.started)
     end
-    if run and left_arena(x, y) then
-        -- The round is given up: over without a result.
-        run = nil
-        say("You left the arena: the round is over", 8, now)
-    end
+    if run and left_arena(x, y) then give_up("You left the arena: the round is over.") end
 
     -- What was crossed since the last tick. A way of more than 20 m is a teleport.
     if last and (x - last.x) ^ 2 + (y - last.y) ^ 2 < 2000 ^ 2 then
@@ -664,9 +823,10 @@ local function tick()
         end
 
         local direction, at = crossed(built.start, 0)
-        if direction == 1 and riding and (not run or run.next == 1) then
+        if direction == 1 and riding and (not run or run.next == 1) and not try("looking for a race of the game", in_race) then
             run = { started = at, next = 1, knockdowns = 0, refusals = 0, refused_at = -100 }
-            message = nil
+            close_display() -- of the round before
+            open_display(course.title)
             log("The round has started.")
         end
 
@@ -678,16 +838,16 @@ local function tick()
                     if now - airborne_at > 0.3 then
                         -- Through the rails on the ground.
                         run.knockdowns = run.knockdowns + 1
-                        say(string.format("Obstacle %d not jumped   +%d", index, course.rules.knockdown), 3, now)
+                        penalty("Not jumped", course.rules.knockdown)
                     elseif jump_outcome == BAD then
                         run.knockdowns = run.knockdowns + 1
                         knock_rail(obstacle, mount)
-                        say(string.format("Knockdown   +%d", course.rules.knockdown), 3, now)
+                        penalty("Knockdown", course.rules.knockdown)
                     else
                         log(string.format("Obstacle %d is clear.", index))
                     end
                 elseif direction and index > run.next then
-                    say(string.format("Off course: obstacle %d is next", run.next), 3, now)
+                    log(string.format("Off course: obstacle %d is next.", run.next))
                 end
             end
         end
@@ -698,14 +858,21 @@ local function tick()
                 if run.next > #course.obstacles then
                     end_run(now, "finished", at - run.started)
                 else
-                    say(string.format("Obstacle %d is still to jump", run.next), 3, now)
+                    log(string.format("Obstacle %d is still to jump.", run.next))
                 end
             end
         end
     end
     last = { x = x, y = y, time = now }
 
-    try("the text over the horse", function() update_hud(subject, now) end)
+    mark(next_objective())
+    if display then
+        if display.close_at and now >= display.close_at then
+            close_display()
+        else
+            show_time(display.final or (run and now - run.started) or 0)
+        end
+    end
 end
 
 local function safe_tick()
@@ -849,25 +1016,7 @@ local point = nil        -- { actor, address, distance } the second point of the
 local menu = nil         -- { popup, address, size_box, message, actions = { [address of a button] = function } }
 local menu_wanted = false
 local chosen = nil       -- the action of the button that was clicked
-local listening = {}     -- the functions of the game that are listened to
 local board_looked = -100
-
-local function listen(path, callback)
-    if listening[path] then return true end
-    local ok, problem = pcall(RegisterHook, path, callback)
-    if ok then
-        listening[path] = true
-    else
-        log_once("The game's " .. path:match("[^:]+$") .. " can't be listened to: " .. tostring(problem))
-    end
-    return ok
-end
-
--- Whether what a function of the game was called on is the object at `address`.
-local function is_object(parameter, address)
-    local ok, object = pcall(function() return parameter:get() end)
-    return ok and address ~= nil and valid(object) and object:GetAddress() == address
-end
 
 -- The race board that is nearest to the middle of the arena.
 local function find_board()
@@ -967,10 +1116,10 @@ local function open_menu()
             if ok then
                 local warning = outside_arena()
                 if warning then log(warning) end
-            else
-                say("That course can't be built", 6)
-                log("That didn't work: " .. tostring(problem))
+                return nil
             end
+            log("That didn't work: " .. tostring(problem))
+            return "That course can't be built: " .. tostring(problem) .. "."
         end)
     end
     if #courses == 0 then
@@ -995,11 +1144,26 @@ board_tick = function()
     if chosen then
         local action = chosen
         chosen = nil
-        local popup = menu and menu.popup
+        local opened = menu
+        local popup = opened and opened.popup
+        -- An action that didn't work returns what to say about it.
         local ok, problem = pcall(action)
-        if not ok then log("That didn't work: " .. tostring(problem)) end
-        if valid(popup) then try("closing the list", function() popup:DeactivateWidget() end) end
-        restore_menu()
+        if not ok then
+            log("That didn't work: " .. tostring(problem))
+            problem = "That didn't work, see UE4SS.log."
+        end
+        -- It is said where the list was, and the message box stays open.
+        local said = problem and valid(popup) and try("saying what didn't work", function()
+            opened.actions = {}
+            opened.size_box:SetContent(opened.message)
+            opened.size_box:ClearMaxDesiredHeight()
+            popup["Set Message"](popup, make_text(problem))
+            return true
+        end)
+        if not said then
+            if valid(popup) then try("closing the list", function() popup:DeactivateWidget() end) end
+            restore_menu()
+        end
     end
 
     if os.clock() - board_looked < 1 then return end
@@ -1043,8 +1207,8 @@ local function describe(output)
     line(string.format("course: %s, anchor: %s, built: %s, feedback of jumps: %s", course and course.name or "none",
         string.format("%.0f %.0f %.0f yaw %.1f", anchor.x, anchor.y, anchor.z, anchor.yaw),
         built and (#built.actors .. " actors") or "no", hooked and "hooked" or "not hooked"))
-    line(string.format("board: %s, list of courses: %s", point and string.format("point at %.0f m from the arena", point.distance / 100) or "no point",
-        menu and "open" or "closed"))
+    line(string.format("board: %s, list of courses: %s, display of the round: %s", point and string.format("point at %.0f m from the arena", point.distance / 100) or "no point",
+        menu and "open" or "closed", display and "open" or "closed"))
     local subject, riding, mount = get_subject()
     if subject then
         local feet = feet_of(subject)
@@ -1074,7 +1238,6 @@ local HELP = {
     "esj menu         the list of courses, as at the race board",
     "esj reset        give up the round",
     "esj test         one obstacle in front of you, without a course",
-    "esj hud screen | world | off   where time and faults are shown",
     "esj debug        what the mod sees, also written to UE4SS.log",
 }
 
@@ -1116,19 +1279,9 @@ RegisterConsoleCommandHandler("esj", function(_, parameters, output)
     elseif command == "menu" then
         menu_wanted = true
     elseif command == "reset" then
-        run = nil
-        message = nil
+        give_up("The round was given up.")
     elseif command == "test" then
         ok, problem = test_obstacle()
-    elseif command == "hud" then
-        local mode = parameters[2]
-        if mode == "screen" or mode == "world" or mode == "off" then
-            hud_mode = mode
-            save_settings()
-            message = { text = "Time and faults are shown here" } -- for a few seconds, see update_hud
-        else
-            ok, problem = false, "esj hud screen, esj hud world, or esj hud off"
-        end
     elseif command == "debug" then
         describe(output)
     else
