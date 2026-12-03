@@ -555,6 +555,31 @@ local function clear_course()
     built = nil
 end
 
+-- The height of the ground at `place`. The height of the anchor is that of
+-- one point, measured at the middle of a character and so only roughly the
+-- ground: what stands on it would hang over the sand or sink into it. The
+-- ground is looked for from above, below any roof, past who stands there.
+local function ground_at(world, place)
+    local ok, z = pcall(function()
+        local ignored = {}
+        local controller = get_controller()
+        if controller then
+            for _, actor in ipairs({ controller.OwnedMountCharacter, controller.PlayerCharacter }) do
+                if valid(actor) then ignored[#ignored + 1] = actor end
+            end
+        end
+        local hit = {}
+        local colour = { R = 0, G = 0, B = 0, A = 0 }
+        local found = UEHelpers.GetKismetSystemLibrary():LineTraceSingle(world,
+            { X = place.x, Y = place.y, Z = place.z + 120 }, { X = place.x, Y = place.y, Z = place.z - 300 },
+            0, true, ignored, 0, hit, true, colour, colour, 0.0) -- what can be seen, nothing drawn
+        return found and hit.ImpactPoint.Z or nil
+    end)
+    if ok and type(z) == "number" and math.abs(z - place.z) <= 300 then return z end
+    log_once("The ground wasn't found under the course: it stands at the height of the anchor. " .. (ok and "" or tostring(z)))
+    return place.z
+end
+
 -- Puts `obstacles` and the two lines into the world around `origin`.
 local function build_course(origin)
     clear_course()
@@ -569,6 +594,7 @@ local function build_course(origin)
 
     for index, obstacle in ipairs(course.obstacles) do
         local place = to_world(origin, obstacle.x, obstacle.y, obstacle.rotation)
+        place.z = ground_at(world, place)
         local actor = keep(spawn_obstacle(world, obstacle, place))
         if not valid(actor) then
             result.world = nil
@@ -592,6 +618,7 @@ local function build_course(origin)
     for key, asset in pairs({ start = START_ASSET, finish = FINISH_ASSET }) do
         local line = course[key]
         local place = to_world(origin, line.x, line.y, line.rotation)
+        place.z = ground_at(world, place)
         result[key] = make_line(place, line.width)
         local class = load_class(asset)
         if class then
