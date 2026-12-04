@@ -11,9 +11,9 @@ https://github.com/user-attachments/assets/d5be6c52-f307-4c95-be8c-43c1477ff5a6
 
 You need to own the game on [Steam](https://store.steampowered.com/app/3258290/Equinox_Homecoming/).
 
-1. Download `equinox-show-jumping-v….zip` from the latest [release](https://github.com/dreamfarer/equinox-show-jumping/releases/latest) and unzip it anywhere, for example, in `Downloads`.
+1. Download `equinox-show-jumping-v….zip` from the latest release ([here](https://github.com/dreamfarer/equinox-show-jumping/releases/latest)) and unzip it anywhere, for example, in `Downloads`.
 2. Open the folder of the game: in Steam, right-click the game and choose **Manage**, then **Browse local files**.
-3. Close the game and copy the `ThunderHorse` folder of the release into the folder of the game, so that it merges with the `ThunderHorse` folder that is there. If UE4SS is there already, its settings and its list of mods are replaced.
+3. Close the game and copy the `ThunderHorse` folder of the release into the folder of the game, so that it merges with the `ThunderHorse` folder that is there. If Windows shows the **Replace or Skip Files** dialog, choose **Replace the files in the destination**. This happens if you already have another mod that uses UE4SS installed.
 4. Draw a course: open `editor/index.html` of the release in a browser and save the course to `ThunderHorse/Binaries/Win64/ue4ss/Mods/EquinoxShowJumping/courses` of the game.
 5. Start the game, go to the race board next to the riding arena, and choose your course at **Show jumping**.
 6. Ride through the start, jump the obstacles in the order of their numbers, and ride through the finish.
