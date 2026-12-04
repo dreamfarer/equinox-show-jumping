@@ -2,10 +2,12 @@
 
 This client-side mod introduces show jumping for [Equinox: Homecoming](https://store.steampowered.com/app/3258290/Equinox_Homecoming/). Draw a course in a web-based course designer and ride it in the riding arena with faults for knockdowns, refusals, and riding over the time allowed.
 
-> [!CAUTION]
-> This mod runs code in an online game. Use it at your own risk. It doesn't read, change, or send any account or player data. Other players do not see your course or your results.
+https://github.com/user-attachments/assets/d5be6c52-f307-4c95-be8c-43c1477ff5a6
 
 ## Getting Started
+
+> [!CAUTION]
+> This mod runs code in an online game. Use it at your own risk. It doesn't read, change, or send any account or player data. Other players do not see your course or your results.
 
 You need to own the game on [Steam](https://store.steampowered.com/app/3258290/Equinox_Homecoming/).
 
@@ -27,3 +29,7 @@ Have feedback, found a bug, have a feature request, or need help? Open an [issue
 This project wouldn't be possible without [Blue Scarab Entertainment](https://www.bluescarab.se/), the studio behind _Equinox: Homecoming_, and the people behind [UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) modding API.
 
 - **[LupinchenBrause](https://github.com/LupinchenBrause)**: Crafted the *Number 1* course.
+
+## Disclaimer
+
+This is an unofficial fan project. It is not affiliated with, endorsed by, or made with the permission of [Blue Scarab Entertainment](https://www.bluescarab.se/). _Equinox: Homecoming_ and everything in it belong to the studio. If you represent the studio and want this project taken down, open an [issue](https://github.com/dreamfarer/equinox-show-jumping/issues/new/choose) or contact me, and I will take it down.
