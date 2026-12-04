@@ -18,6 +18,8 @@ You need to own the game on [Steam](https://store.steampowered.com/app/3258290/E
 5. Start the game, go to the race board next to the riding arena, and choose your course at **Show jumping**.
 6. Ride through the start, jump the obstacles in the order of their numbers, and ride through the finish.
 
+The mod works together with [Equinox: Homecoming First Person](https://github.com/dreamfarer/equinox-first-person). Both come with the same UE4SS, so install them in any order.
+
 To remove the mod, delete `EquinoxShowJumping` from `ThunderHorse/Binaries/Win64/ue4ss/Mods`. To remove UE4SS as well, delete `dwmapi.dll` and `ue4ss` from `ThunderHorse/Binaries/Win64`.
 
 ## Help, Feedback, Issues, Suggestions
