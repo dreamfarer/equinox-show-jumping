@@ -9,3 +9,5 @@ AGENTS.md
 CLAUDE.md
 /tests/Binaries/Mods/EquinoxShowJumping/settings.txt
 /tests/Binaries/Mods/EquinoxShowJumping/results.csv
+/tests/Binaries/Mods/EquinoxShowJumping/notice.txt
+/tests/build_id.txt

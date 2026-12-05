@@ -19,6 +19,8 @@ You need to own the game on [Steam](https://store.steampowered.com/app/3258290/E
 
 The mod works together with [Equinox: Homecoming First Person](https://github.com/dreamfarer/equinox-first-person). Both come with the same UE4SS, so install them in any order.
 
+The mod is made for one version of the game. After an update of the game, it switches itself off, so that it can't crash the game, and says so in the main menu. Download the latest release then; if there is none for the updated game yet, the game runs as without the mod until there is.
+
 To remove the mod, delete `EquinoxShowJumping` from `ThunderHorse/Binaries/Win64/ue4ss/Mods`. To remove UE4SS as well, delete `dwmapi.dll` and `ue4ss` from `ThunderHorse/Binaries/Win64`.
 
 A built course is one file in `ThunderHorse/Binaries/Win64/ue4ss/Mods/EquinoxShowJumping/courses` of the game, which you can share. When receiving courses of others, put them in the same folder.

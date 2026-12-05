@@ -186,6 +186,11 @@ function LoopInGameThreadWithDelay(_, callback)
         callback()
         frame()
     end
+    return 1 -- what UE4SS knows the loop by
+end
+-- A loop that was ended isn't called again.
+function CancelDelayedAction(handle)
+    if handle == 1 then loop = nil end
 end
 -- The game's message box and what the mod puts into it.
 local popup, buttons, list, field = nil, {}, nil, nil
@@ -249,7 +254,18 @@ local time_library = object({ ["Format Time Long"] = function(_, seconds, _, out
     local text = string.format("%02d:%02d:%03d", whole // 60, whole % 60, math.floor((seconds - whole) * 1000 + 0.5))
     out.Text = { ToString = function() return text end }
 end })
+-- The game as the mod finds it when it starts: `version` is the game's
+-- settings object of its version, and `menu` the HUD of its main menu while
+-- the player is there.
+local game = {}
+-- That settings object, of a game that names this build and version.
+function game.says(build, version)
+    local major, minor, hotfix = version:match("^(%d+)%.(%d+)%.(%d+)$")
+    return object({ Build = { ToString = function() return build end },
+        Major = tonumber(major), Minor = tonumber(minor), Hotfix = tonumber(hotfix) })
+end
 function StaticFindObject(path)
+    if path:find("Default__GameVersion", 1, true) and game.version then return game.version end
     if path:find("WidgetBlueprintLibrary", 1, true) then return library end
     if path:find("Default__BFL_UserInterface_C", 1, true) then return time_library end
     return object({ path = path, ForEachFunction = function() end })
@@ -276,6 +292,7 @@ local board = object({
     GetActorScale3D = function() return { X = 1, Y = 1, Z = 1 } end,
 })
 function FindFirstOf(name)
+    if name == "BP_EntryHUD_C" then return game.menu end
     if name == "WBP_OverallUILayout_C" then return layout end
     if name == "AC_ControllerRace_C" then return race_component end
     return controller
@@ -293,11 +310,18 @@ function print(text) printed[#printed + 1] = text end
 
 -- The mod reads its files from two folders above its script.
 local file = assert(io.open("runtime/scripts/main.lua", "r"))
-local chunk = assert(load(file:read("a"), "@tests/Binaries/Mods/EquinoxShowJumping/scripts/main.lua"))
+game.source = file:read("a")
+local chunk = assert(load(game.source, "@tests/Binaries/Mods/EquinoxShowJumping/scripts/main.lua"))
 file:close()
+-- The mod only starts in the game it was tried with: the game of the test
+-- names the version and the build that main.lua was made for.
+game.made_for = assert(game.source:match('\n    local MADE_FOR = "(%d+%.%d+%.%d+)"'), "main.lua names the version of the game it was made for")
+game.build = assert(game.source:match('\n    local BUILDS = { %["([^"]+)"%] = true'), "main.lua names the build of the game it was tried with")
+game.version = game.says(game.build, game.made_for)
 local MOD = "tests/Binaries/Mods/EquinoxShowJumping/"
 os.remove(MOD .. "settings.txt")
 os.remove(MOD .. "results.csv")
+os.remove(MOD .. "notice.txt")
 -- What a run that failed has left of the courses it makes.
 for _, name in ipairs({ "my-course", "derby", "grand-prix", "grand-prix-2" }) do
     os.remove(MOD .. "courses/" .. name .. ".json")
@@ -1155,4 +1179,135 @@ expect(not file_text("grand-prix"), "nothing of the test is left in the courses 
 expect(#standing(OBSTACLE) == 3 and saved_settings():find("course=straight\n", 1, true) and texts():find("^Straight  %(built%) | Rename | "),
     "the course in the arena stays when another one is deleted, not: " .. texts())
 close_box()
+
+-- The mod only starts in a build of the game it was tried with. In another
+-- one, UE4SS gets nothing from it but the loop that says so in the main
+-- menu, once, with the message box of the game's layout there.
+do
+    local NOTICE = MOD .. "notice.txt"
+    local OTHER = "99999-20270101T0000000000Z"
+    local shown = {}
+    local menu = object({ RootLayout = object({ ShowMessageBox = function(_, header, body) shown[#shown + 1] = { header = header, body = body } end }) })
+    -- Starts the game again with the mod in it. The game names this build and
+    -- version, or nothing; the script of the mod is at `path`.
+    local function start(build, version, path)
+        commands, hooks, loop, frame, shown, printed = {}, {}, nil, function() end, {}, {}
+        game.menu = nil
+        game.version = build and game.says(build, version)
+        assert(load(game.source, "@" .. (path or MOD .. "scripts/main.lua")))()
+    end
+    local function said(text)
+        for _, line in ipairs(printed) do
+            if line:find(text, 1, true) then return true end
+        end
+        return false
+    end
+    -- UE4SS calls the loop of a mod that didn't start twice a second.
+    local function wait(seconds)
+        for _ = 1, seconds * 2 do
+            cpu = cpu + 0.47
+            if loop then loop() end
+        end
+    end
+    local function exists(path)
+        local found = io.open(path, "r")
+        if found then found:close() end
+        return found ~= nil
+    end
+    local standing_before = #spawned
+
+    expect(commands.esj ~= nil and not said("Not started"), "in the game it was made for, the mod has started")
+
+    start(OTHER, "1.11.0")
+    expect(commands.esj == nil and next(hooks) == nil and loop ~= nil, "in another build of the game, the mod gives UE4SS no command and listens to nothing")
+    expect(said("Not started") and said(game.made_for) and said(OTHER) and said("version 1.11.0") and not said("Started."), "the log says which game the mod was made for and which one this is")
+    wait(3)
+    expect(loop ~= nil, "the mod waits for the main menu")
+    cpu = cpu + 400
+    wait(1)
+    expect(loop == nil and #shown == 0, "and not for ever")
+    start(OTHER, "1.11.0")
+    game.menu = object({}) -- the main menu before it has its layout
+    wait(3)
+    expect(#shown == 0 and not exists(NOTICE), "nothing is said before the main menu is there")
+    game.menu = menu
+    loop()
+    expect(#shown == 0, "the main menu is given a moment first")
+    wait(2)
+    expect(#shown == 1 and shown[1].header == "Show jumping", "then the game's message box of the main menu says it")
+    expect(shown[1].body:find("The game is version 1.11.0 now, and this version of the mod was made for version " .. game.made_for .. ".", 1, true)
+        and shown[1].body:find("stays switched off", 1, true) and shown[1].body:find("github.com/dreamfarer/equinox-show-jumping/releases", 1, true),
+        "it names both versions, says that the mod is off and where a new one is, not: " .. shown[1].body)
+    expect(not shown[1].body:find("[<>]"), "nothing in it is read as a style by the game's text")
+    expect(exists(NOTICE), "while the message is new, a file says that it is being shown")
+    wait(6)
+    expect(not exists(NOTICE) and loop == nil, "the file goes when the game is still running a moment later, and the loop ends")
+    game.menu = nil
+    wait(5)
+    game.menu = menu
+    wait(5)
+    expect(#shown == 1 and #spawned == standing_before and next(hooks) == nil and commands.esj == nil, "it is said once, and the mod does nothing else")
+
+    -- A new build with the number of the version before.
+    start(OTHER, game.made_for)
+    game.menu = menu
+    wait(2)
+    expect(#shown == 1 and shown[1].body:find("The game was updated since this version of the mod was made.", 1, true) and not shown[1].body:find("now", 1, true),
+        "a build that is new under the same number is an update too, not: " .. shown[1].body)
+
+    -- The game ended while the message was new: the start after that leaves
+    -- it out, and the one after that says it again.
+    expect(exists(NOTICE), "the game ends with the message on the screen")
+    start(OTHER, "1.11.0")
+    expect(loop == nil and commands.esj == nil and not exists(NOTICE) and said("it isn't said this time"), "the next start doesn't say it and doesn't start the mod either")
+    start(OTHER, "1.11.0")
+    game.menu = menu
+    wait(2)
+    expect(#shown == 1, "the start after that says it again")
+    wait(6)
+
+    -- A main menu that has changed too.
+    local asked = 0
+    start(OTHER, "1.11.0")
+    game.menu = object({ RootLayout = object({ ShowMessageBox = function()
+        asked = asked + 1
+        error("the game has no such message box")
+    end }) })
+    wait(10)
+    expect(asked == 1 and loop == nil and said("It can't be said in the main menu") and not exists(NOTICE), "a main menu that can't say it is asked once and only costs a line in the log")
+
+    -- What the game says and what build_id.txt in its folder says both count.
+    -- The folder of the game is the one above the folder that Binaries is in:
+    -- with the script at this path, that is tests.
+    local ELSEWHERE = "tests/game/Binaries/Mods/EquinoxShowJumping/scripts/main.lua"
+    local function build_file(text)
+        local written = assert(io.open("tests/build_id.txt", "wb"))
+        written:write(text)
+        written:close()
+    end
+    build_file("\239\187\191" .. game.build .. "\r\n")
+    start(nil, nil, ELSEWHERE)
+    expect(commands.esj ~= nil and not said("Not started"), "the file of the game is enough when the game says nothing")
+    start(game.build, game.made_for, ELSEWHERE)
+    expect(commands.esj ~= nil, "the mod starts when both name the build it was tried with")
+    start(OTHER, "1.11.0", ELSEWHERE)
+    expect(commands.esj == nil and said("Not started"), "the mod doesn't start when the game names another build than its file")
+    build_file(OTHER .. "\n")
+    start(game.build, game.made_for, ELSEWHERE)
+    expect(commands.esj == nil and said("Not started"), "and not when the file names another build than the game")
+    start(nil, nil, ELSEWHERE)
+    game.menu = menu
+    wait(2)
+    expect(commands.esj == nil and #shown == 1 and shown[1].body:find("The game was updated since", 1, true),
+        "the file alone says that the game is another one, and it is said without a folder to remember it in")
+    build_file("<b>\n")
+    start(nil, nil, ELSEWHERE)
+    expect(commands.esj == nil and said("build_id.txt: ?b?") and not said("<b>"), "a file with anything else in it is another build, and isn't logged as it is")
+    os.remove("tests/build_id.txt")
+    start(nil, nil, ELSEWHERE)
+    game.menu = menu
+    wait(2)
+    expect(commands.esj == nil and #shown == 1 and shown[1].body:find("can't find out which version of the game this is", 1, true),
+        "a game that names no build anywhere isn't one the mod was tried with")
+end
 real_print("simulate.lua: all passed")

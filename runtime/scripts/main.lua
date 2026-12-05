@@ -15,6 +15,9 @@
 -- it, and a round is shown in the game's own display of a race. `esj` in the
 -- console of the game measures the arena and says what the mod sees, see HELP
 -- below.
+--
+-- All of that is for the version of the game the mod was tried with. In
+-- another one, the mod doesn't start, see "The version of the game" below.
 
 local json = require("json")
 local UEHelpers = require("UEHelpers")
@@ -161,10 +164,148 @@ local function is_object(parameter, address)
 end
 
 ---------------------------------------------------------------------------
--- Files of the mod: settings.txt, courses/, results.csv
+-- The version of the game
+--
+-- The mod uses the game by the names that its parts have in one version of
+-- it. After an update of the game, such a name may stand for something else,
+-- and what was made for the version before can crash the game. So the mod
+-- only starts in a build of the game it was tried with. In any other one,
+-- nothing of this file below here is run: the mod says so in the main menu,
+-- once, and that is all it does.
 ---------------------------------------------------------------------------
 
 local folder = debug.getinfo(1, "S").source:match("^@(.*)[/\\][^/\\]+[/\\][^/\\]+$")
+local game_build = nil -- the build of the game the mod runs in, for `esj debug`
+
+do
+    -- What the mod was tried with: the version as the game shows it, and how
+    -- the game names its builds of it. The game writes both to its log when
+    -- it starts ("ThunderHorse Version 1.10.2 Build ..."), and the name of the
+    -- build is in build_id.txt in the folder of the game.
+    --
+    -- After an update of the game: try the mod in it, then set both. A build
+    -- is added to the others if the mod is to run in all of them.
+    local MADE_FOR = "1.10.2"
+    local BUILDS = { ["22472-20261130T2154478399Z"] = true }
+
+    -- What is said in the main menu comes from the game's own message box
+    -- there: the layout of the main menu shows it.
+    local MENU = "BP_EntryHUD_C" -- the game's HUD of the main menu; `RootLayout` is its layout
+    local AFTER = 1    -- seconds from when the main menu is there to the message
+    local SETTLED = 5  -- seconds after which a message that was shown has done no harm
+    local GIVE_UP = 300 -- seconds without a main menu
+
+    -- A build as it is logged: it is read from a file and from the game.
+    local function plain(build)
+        return (build:sub(1, 60):gsub("[^%w%.%-_+:]", "?"))
+    end
+
+    -- The build that build_id.txt names. It is in the folder of the game, the
+    -- one above the folder that Binaries is in.
+    local function build_in_file()
+        local root = folder and folder:match("^(.*)[/\\][^/\\]+[/\\]Binaries[/\\]")
+        local file = root and io.open(root .. "/build_id.txt", "r")
+        if not file then return nil end
+        local text = file:read(200) or ""
+        file:close()
+        text = text:gsub("^\239\187\191", ""):match("^%s*(.-)%s*$")
+        return text ~= "" and text or nil
+    end
+
+    -- The build and the version that the game itself names: it reads them
+    -- into its settings object of the version when it starts.
+    local function build_in_game()
+        local build, version
+        pcall(function()
+            local settings = StaticFindObject("/Script/ThunderHorse.Default__GameVersion")
+            if not valid(settings) then return end
+            local value = settings.Build
+            if type(value) ~= "string" then value = value:ToString() end
+            if type(value) == "string" and value ~= "" then build = value end
+            version = string.format("%d.%d.%d", settings.Major, settings.Minor, settings.Hotfix)
+        end)
+        return build, build and version or nil
+    end
+
+    local in_file, in_game, version = build_in_file(), build_in_game()
+    game_build = in_game or in_file
+    if game_build then game_build = plain(game_build) end
+    -- Both have to name a build that is known. One of them may be missing.
+    local known = game_build ~= nil and (not in_file or BUILDS[in_file] == true) and (not in_game or BUILDS[in_game] == true)
+
+    if not known then
+        log(string.format("Not started: the mod was made for version %s of the game, and this is another one (build_id.txt: %s, the game: %s%s).",
+            MADE_FOR, in_file and plain(in_file) or "not read", in_game and plain(in_game) or "not read", version and ", version " .. version or ""))
+
+        local reason
+        if not game_build then
+            reason = "The mod can't find out which version of the game this is. It was made for version " .. MADE_FOR .. "."
+        elseif version and version ~= MADE_FOR then
+            reason = "The game is version " .. version .. " now, and this version of the mod was made for version " .. MADE_FOR .. "."
+        else
+            reason = "The game was updated since this version of the mod was made."
+        end
+        local message = reason .. " The mod stays switched off, so that it can't crash the game.\r\n\r\n"
+            .. "Look for a new version of the mod at github.com/dreamfarer/equinox-show-jumping/releases."
+
+        -- The message is a call into a game the mod doesn't know. Should the
+        -- game end by it, the file below is still there at the next start,
+        -- and the message isn't tried then: the game doesn't end by it at
+        -- every start.
+        local mark = folder and folder .. "/notice.txt"
+        local left = mark and io.open(mark, "r")
+        if left then
+            left:close()
+            os.remove(mark)
+            log("The game ended while this was said in the main menu the last time: it isn't said this time.")
+            return
+        end
+
+        local began, seen_at, shown_at, done = os.clock(), nil, nil, false
+        local function step()
+            local now = os.clock()
+            if shown_at then
+                if now - shown_at < SETTLED then return end
+                if mark then os.remove(mark) end
+                done = true
+                return
+            end
+            local hud = FindFirstOf(MENU)
+            local layout = valid(hud) and hud.RootLayout
+            if not valid(layout) then
+                seen_at = nil
+                if now - began > GIVE_UP then done = true end
+                return
+            end
+            seen_at = seen_at or now
+            if now - seen_at < AFTER then return end
+            local file = mark and io.open(mark, "w")
+            if file then file:close() end
+            shown_at = now
+            layout:ShowMessageBox(make_text("Show jumping"), make_text(message))
+            log("Said in the main menu.")
+        end
+        local loop
+        loop = LoopInGameThreadWithDelay(500, function()
+            if not done then
+                local ok, problem = pcall(step)
+                if not ok then
+                    -- The game didn't end by it: nothing has to be remembered.
+                    if mark then os.remove(mark) end
+                    done = true
+                    log("It can't be said in the main menu: " .. tostring(problem))
+                end
+            end
+            -- UE4SS calls this until it is told not to.
+            if done and loop and type(CancelDelayedAction) == "function" then pcall(CancelDelayedAction, loop) end
+        end)
+        return
+    end
+end
+
+---------------------------------------------------------------------------
+-- Files of the mod: settings.txt, courses/, results.csv
+---------------------------------------------------------------------------
 
 -- Where the middle of a course is in the world and where its y axis points
 -- to, in centimetres and degrees of the game: the riding arena of the game
@@ -2513,6 +2654,7 @@ local function describe(output)
     line(string.format("course: %s, anchor: %s, built: %s, feedback of jumps: %s", course and course.name or "none",
         string.format("%.0f %.0f %.0f yaw %.1f", anchor.x, anchor.y, anchor.z, anchor.yaw),
         built and (#built.actors .. " actors") or "no", hooked and "hooked" or "not hooked"))
+    line("game: build " .. tostring(game_build))
     line(string.format("board: %s, list of courses: %s, display of the round: %s", point and string.format("point at %.0f m from the arena", point.distance / 100) or "no point",
         menu and "open" or "closed", display and "open" or "closed"))
     line(string.format("editor: %s, carried: %s", not tool and "no point" or not tool.active and "resting"
