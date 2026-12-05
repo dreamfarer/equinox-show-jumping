@@ -2,7 +2,7 @@
 
 This client-side mod introduces show jumping for [Equinox: Homecoming](https://store.steampowered.com/app/3258290/Equinox_Homecoming/). Build a course in the riding arena and ride it with faults for knockdowns, refusals, and riding over the time.
 
-https://github.com/user-attachments/assets/d5be6c52-f307-4c95-be8c-43c1477ff5a6
+https://github.com/user-attachments/assets/48b72634-74dd-45e1-8a96-0948f58df673
 
 ## Getting Started
 
