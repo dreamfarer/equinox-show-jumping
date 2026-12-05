@@ -20,9 +20,6 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v6
 
-      - name: Check the designer
-        run: node --check editor/editor.js
-
       - name: Fetch UE4SS
         env:
           GH_TOKEN: ${{ github.token }}
@@ -61,7 +58,7 @@ jobs:
           cp -r runtime/scripts courses "$mod"
           touch "$mod/enabled.txt"
 
-          cp -r editor README.md LICENSE "$folder"
+          cp README.md LICENSE "$folder"
           zip -r "$folder.zip" "$folder"
 
       - name: Publish

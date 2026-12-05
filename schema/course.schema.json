@@ -2,14 +2,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/dreamfarer/equinox-show-jumping/schema/course.schema.json",
   "title": "Course of Equinox Show Jumping",
-  "description": "Metres around the middle of the arena: x to the right, y up on the drawing. A rotation is a heading in degrees, clockwise from up.",
+  "description": "A course as the mod saves it. Metres around the middle of the arena: x to the right, y towards its far end. A rotation is a heading in degrees, clockwise from the direction of y.",
   "type": "object",
   "required": ["version", "start", "finish", "obstacles"],
   "properties": {
     "version": { "const": 1 },
     "name": { "type": "string", "maxLength": 60 },
     "arena": {
-      "description": "The size of the drawing. The mod doesn't use it.",
+      "description": "The size of the drawing in a course of the former course designer. The mod doesn't use it and doesn't save it.",
       "type": "object",
       "properties": {
         "width": { "type": "number", "minimum": 10, "maximum": 200 },
@@ -19,9 +19,8 @@
     "start": { "$ref": "#/$defs/line" },
     "finish": { "$ref": "#/$defs/line" },
     "obstacles": {
-      "description": "In the order they are jumped in.",
+      "description": "In the order they are jumped in. A course without one can't be ridden yet.",
       "type": "array",
-      "minItems": 1,
       "maxItems": 30,
       "items": {
         "type": "object",

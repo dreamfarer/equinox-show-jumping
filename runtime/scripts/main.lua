@@ -8,9 +8,13 @@
 -- obstacle of the game, and the server doesn't need to know the obstacle.
 --
 -- A course is chosen at the race board next to the arena, which gets a second
--- point to interact with. What is next has the game's arrow over it, and a
--- round is shown in the game's own display of a race. `esj` in the console of
--- the game measures the arena and says what the mod sees, see HELP below.
+-- point to interact with; courses are made, renamed and deleted there too. A
+-- course is changed in the arena, on foot: a point to interact with goes with
+-- the player, to place an obstacle on the ground they look at and to move,
+-- change or remove what they look at. What is next has the game's arrow over
+-- it, and a round is shown in the game's own display of a race. `esj` in the
+-- console of the game measures the arena and says what the mod sees, see HELP
+-- below.
 
 local json = require("json")
 local UEHelpers = require("UEHelpers")
@@ -58,8 +62,10 @@ local OBSTACLES = {
 -- "very low" to "very high", and a horse refuses what is higher than the
 -- last one, at about 1.62 m. These are the middles of the bands.
 local HEIGHTS = { 0.5, 0.75, 1.0, 1.25, 1.5 }
+local HEIGHT_NAMES = { "very low", "low", "medium", "high", "very high" }
 -- The game has rails of these lengths.
 local WIDTHS = { 3, 4, 5 }
+local MAX_OBSTACLES = 30
 local RAIL_ASSET = "/Game/Art/Environment/RaceObjects/SM_JumpPosts_HorisontalBarrier_%dm_A"
 local START_ASSET = "/Game/Blueprints/Races/Objectives/Gates/BP_RaceGate"
 local FINISH_ASSET = "/Game/Blueprints/Races/Objectives/BP_RaceFinishLine"
@@ -160,14 +166,20 @@ end
 
 local folder = debug.getinfo(1, "S").source:match("^@(.*)[/\\][^/\\]+[/\\][^/\\]+$")
 
--- Where the middle of the drawing is in the world and where its upper edge
--- points to, in centimetres and degrees of the game: the riding arena of the
--- game (Green Island), as measured with `esj corner` on 2026-12-03, with its
--- size below. `esj corner` and `esj anchor` replace both.
+-- Where the middle of a course is in the world and where its y axis points
+-- to, in centimetres and degrees of the game: the riding arena of the game
+-- (Green Island), as measured with `esj corner` on 2026-12-03, with its size
+-- below. `esj corner` and `esj anchor` replace both.
 local anchor = { x = 25871.9, y = -13359.5, z = -3506.0, yaw = 120.0 }
 local course_name = nil
 local arena = { width = 35.4, length = 64.4 } -- in metres; nil after `esj anchor`, which doesn't measure
 local corners = {}   -- the corners entered so far
+-- The name of the file of a course, without ".json": nothing that leads out
+-- of the courses folder.
+local NAME = "^[A-Za-z0-9_%-]+$"
+local TITLE_LENGTH = 60 -- of the name a course is shown with, in bytes
+-- The rules of a course that says nothing else.
+local RULES = { time_allowed = 90, knockdown = 4, refusal = 4, refusals_to_eliminate = 3, time_fault_seconds = 4 }
 
 local function load_settings()
     local file = folder and io.open(folder .. "/settings.txt", "r")
@@ -179,10 +191,13 @@ local function load_settings()
     end
     file:close()
     local x, y, z, yaw = tonumber(values.anchor_x), tonumber(values.anchor_y), tonumber(values.anchor_z), tonumber(values.anchor_yaw)
-    if x and y and z and yaw then anchor = { x = x, y = y, z = z, yaw = yaw } end
-    if values.course and values.course:match("^[%w_%-]+$") then course_name = values.course end
     local width, length = tonumber(values.arena_width), tonumber(values.arena_length)
-    if width and length and width > 0 and length > 0 then arena = { width = width, length = length } end
+    if x and y and z and yaw then
+        -- The size goes with the middle: an arena that was set with `esj anchor` has none.
+        anchor, arena = { x = x, y = y, z = z, yaw = yaw }, nil
+        if width and length and width > 0 and length > 0 then arena = { width = width, length = length } end
+    end
+    if values.course and values.course:match(NAME) then course_name = values.course end
 end
 
 local function save_settings()
@@ -219,35 +234,129 @@ local function read_line(value, label)
     }
 end
 
+local function course_path(name)
+    return folder .. "/courses/" .. name .. ".json"
+end
+
+-- The name a course is shown with: on one line, not longer than one, and
+-- without what a file of someone else or a text field may bring along.
+local function clean_title(text)
+    if type(text) ~= "string" then return nil end
+    -- By their bytes, not by the classes of Lua: those depend on the language
+    -- of Windows and would take letters of several bytes apart.
+    text = text:gsub("[\0-\31\127]", " "):gsub(" +", " "):match("^ ?(.-) ?$"):sub(1, TITLE_LENGTH)
+    -- Not cut in the middle of a letter of several bytes.
+    while #text > 0 and not utf8.len(text) do text = text:sub(1, -2) end
+    text = text:match("^(.-) ?$")
+    return text ~= "" and text or nil
+end
+
+-- A name for the file of a course with this title: its letters and digits in
+-- lower case with - in between, and a number behind it if another course has
+-- that name. `own` is the name the course has now, which it may keep.
+local function free_name(title, own)
+    local base = title:gsub("[A-Z]", function(letter) return string.char(letter:byte() + 32) end)
+        :gsub("[^a-z0-9]+", "-"):gsub("^%-", ""):sub(1, 40):gsub("%-$", "")
+    if base == "" then base = "course" end
+    local name, number = base, 1
+    while name ~= own do
+        local file = io.open(course_path(name), "r")
+        if not file then break end
+        file:close()
+        number = number + 1
+        name = base .. "-" .. number
+    end
+    return name
+end
+
+-- The order of the names in the file of a course.
+local COURSE_ORDER = { "version", "name", "start", "finish", "obstacles", "rules", "type", "x", "y", "rotation", "width", "height",
+    "direction", "timeAllowed", "knockdownFaults", "refusalFaults", "refusalsToEliminate", "timeFaultSeconds" }
+
+-- Writes a course to courses/<its name>.json. It is written next to its file
+-- and takes its place once it is complete: the course that was there isn't
+-- lost if the game ends in between.
+local function write_course(saved)
+    local function line(value)
+        return { x = value.x, y = value.y, rotation = value.rotation, width = value.width }
+    end
+    local rules = saved.rules
+    local data = {
+        version = 1, name = saved.title, start = line(saved.start), finish = line(saved.finish), obstacles = {},
+        rules = { timeAllowed = rules.time_allowed, knockdownFaults = rules.knockdown, refusalFaults = rules.refusal,
+            refusalsToEliminate = rules.refusals_to_eliminate, timeFaultSeconds = rules.time_fault_seconds },
+    }
+    for index, obstacle in ipairs(saved.obstacles) do
+        data.obstacles[index] = { type = obstacle.type, x = obstacle.x, y = obstacle.y, rotation = obstacle.rotation,
+            width = obstacle.width, height = obstacle.height, direction = obstacle.both and "both" or "forward" }
+    end
+    local ok, text = pcall(json.encode, data, COURSE_ORDER)
+    if not ok then return false, tostring(text) end
+
+    local path = course_path(saved.name)
+    local file = io.open(path .. ".tmp", "wb")
+    if not file then return false, "the courses folder of the mod is missing or can't be written to" end
+    local written = file:write(text)
+    file:close()
+    if not written then
+        os.remove(path .. ".tmp")
+        return false, "the file can't be written"
+    end
+    os.remove(path)
+    if os.rename(path .. ".tmp", path) then return true end
+    -- Not put in its place: written there instead.
+    file = io.open(path, "wb")
+    written = file and file:write(text)
+    if file then file:close() end
+    if not written then return false, "the file can't be written, the course is in " .. saved.name .. ".json.tmp" end
+    os.remove(path .. ".tmp")
+    return true
+end
+
+-- A course without obstacles: the start and the finish, straight up the
+-- arena, to be moved.
+local function new_course(name, title)
+    local reach = arena and math.max(2, math.min(20, math.floor(arena.length / 2 - 4))) or 20
+    local rules = {}
+    for key, value in pairs(RULES) do rules[key] = value end
+    return {
+        name = name, title = title,
+        start = { x = 0, y = -reach, rotation = 0, width = GATE_WIDTH },
+        finish = { x = 0, y = reach, rotation = 0, width = GATE_WIDTH },
+        obstacles = {},
+        rules = rules,
+    }
+end
+
 -- Reads and checks courses/<name>.json. Everything is checked and limited
 -- here: a course may come from someone else.
 local function read_course(name)
-    if type(name) ~= "string" or not name:match("^[%w_%-]+$") then
+    if type(name) ~= "string" or not name:match(NAME) then
         error("the name of a course has letters, digits, - and _ only", 0)
     end
-    local file = io.open(folder .. "/courses/" .. name .. ".json", "r")
+    local file = io.open(course_path(name), "r")
     if not file then error("there is no " .. name .. ".json in the courses folder of the mod", 0) end
     local text = file:read("a")
     file:close()
     local data = json.decode(text)
     if type(data) ~= "table" or data.version ~= 1 then error("not a course of version 1", 0) end
-    if type(data.obstacles) ~= "table" or #data.obstacles < 1 or #data.obstacles > 30 then
-        error("a course has 1 to 30 obstacles", 0)
+    if type(data.obstacles) ~= "table" or #data.obstacles > MAX_OBSTACLES then
+        error("a course has up to " .. MAX_OBSTACLES .. " obstacles", 0)
     end
 
     local rules = type(data.rules) == "table" and data.rules or {}
     local course = {
         name = name,
-        title = type(data.name) == "string" and data.name:sub(1, 60) or name,
+        title = clean_title(data.name) or name,
         start = read_line(data.start, "start"),
         finish = read_line(data.finish, "finish"),
         obstacles = {},
         rules = {
-            time_allowed = number_in(rules.timeAllowed, 5, 3600, 90),
-            knockdown = number_in(rules.knockdownFaults, 0, 100, 4),
-            refusal = number_in(rules.refusalFaults, 0, 100, 4),
-            refusals_to_eliminate = math.floor(number_in(rules.refusalsToEliminate, 1, 100, 3)),
-            time_fault_seconds = number_in(rules.timeFaultSeconds, 0.1, 60, 4),
+            time_allowed = number_in(rules.timeAllowed, 5, 3600, RULES.time_allowed),
+            knockdown = number_in(rules.knockdownFaults, 0, 100, RULES.knockdown),
+            refusal = number_in(rules.refusalFaults, 0, 100, RULES.refusal),
+            refusals_to_eliminate = math.floor(number_in(rules.refusalsToEliminate, 1, 100, RULES.refusals_to_eliminate)),
+            time_fault_seconds = number_in(rules.timeFaultSeconds, 0.1, 60, RULES.time_fault_seconds),
         },
     }
     for index, value in ipairs(data.obstacles) do
@@ -284,9 +393,10 @@ end
 ---------------------------------------------------------------------------
 -- From the drawing to the world
 --
--- A course is drawn in metres around the middle of the arena: x to the right,
--- y up, a rotation clockwise from up, as a compass. The anchor says where
--- that middle is in the world and which heading "up" has there.
+-- The file of a course is a drawing of it, in metres around the middle of the
+-- arena: x to the right, y up, a rotation clockwise from up, as a compass.
+-- The anchor says where that middle is in the world and which heading "up"
+-- has there.
 ---------------------------------------------------------------------------
 
 local function to_world(origin, x, y, rotation)
@@ -322,6 +432,30 @@ local function crossing(line, x0, y0, x1, y1, margin)
     local aside = -(cross_x - line.x) * line.forward_y + (cross_y - line.y) * line.forward_x
     if math.abs(aside) > line.half + (margin or 0) then return nil end
     return after >= 0 and 1 or -1, fraction
+end
+
+-- From the world back to the drawing: x, y and the rotation there.
+local function to_drawing(origin, x, y, yaw)
+    local heading = math.rad(origin.yaw)
+    local dx, dy = (x - origin.x) / 100, (y - origin.y) / 100
+    return dy * math.cos(heading) - dx * math.sin(heading), dx * math.cos(heading) + dy * math.sin(heading), yaw - origin.yaw
+end
+
+-- The point of a line that is nearest to (x, y), and how far away it is.
+local function nearest_on(line, x, y)
+    local aside = -(x - line.x) * line.forward_y + (y - line.y) * line.forward_x
+    aside = math.max(-line.half, math.min(line.half, aside))
+    local near_x, near_y = line.x - line.forward_y * aside, line.y + line.forward_x * aside
+    return near_x, near_y, math.sqrt((x - near_x) ^ 2 + (y - near_y) ^ 2)
+end
+
+local function snap(value, step)
+    return math.floor(value / step + 0.5) * step
+end
+
+-- A rotation from -180 up to 180 degrees.
+local function turned(rotation)
+    return (rotation + 180) % 360 - 180
 end
 
 ---------------------------------------------------------------------------
@@ -504,8 +638,21 @@ end
 -- The course in the world
 ---------------------------------------------------------------------------
 
-local course = nil -- the course that was read
-local built = nil  -- what stands in the world: { world, actors, obstacles, start, finish, marked }
+local course = nil  -- the course that was read
+local built = nil   -- what stands in the world: { world, actors, obstacles, lines, start, finish, arrows, arrows_shown, marked }
+-- What of the course the player carries to another place, see the editor:
+-- { kind, item, actor, label, arrow, from = where it was, fresh = a new obstacle }
+local carried = nil
+local aimed = nil   -- the actor the editor is about: it has the game's arrow over it
+
+-- What is carried goes back to where it was; a new obstacle was never part of
+-- the course. Returns whether something was carried.
+local function put_back()
+    local held = carried
+    carried = nil
+    if held and held.from then held.item.x, held.item.y, held.item.rotation = held.from.x, held.from.y, held.from.rotation end
+    return held ~= nil
+end
 
 local function spawn(world, class, place)
     return world:SpawnActor(class, { X = place.x, Y = place.y, Z = place.z }, { Pitch = 0, Yaw = place.yaw, Roll = 0 })
@@ -567,6 +714,123 @@ end
 local function hide_part(part)
     part:SetVisibility(false, false)
     part:SetCollisionEnabled(NO_COLLISION)
+end
+
+-- Moves an actor that stands in the world. The game only moves what may
+-- move; when the root of an actor may, its parts may too and go with it.
+local function move_actor(actor, place)
+    if not valid(actor) then return end
+    actor.RootComponent:SetMobility(MOVABLE)
+    actor:K2_SetActorLocationAndRotation({ X = place.x, Y = place.y, Z = place.z }, { Pitch = 0, Yaw = place.yaw, Roll = 0 }, false, {}, true)
+end
+
+-- Where the number of an obstacle stands: beside it, on the side it is jumped from.
+local function number_place(place, obstacle)
+    local heading = math.rad(place.yaw)
+    return {
+        x = place.x - math.sin(heading) * (obstacle.width * 50 + 40),
+        y = place.y + math.cos(heading) * (obstacle.width * 50 + 40),
+        z = place.z + obstacle.height * 100 + 90,
+        yaw = place.yaw + 180,
+    }
+end
+
+-- Where the sign of the start and of the finish stands: over the line.
+local function sign_place(place)
+    return { x = place.x, y = place.y, z = place.z + 260, yaw = place.yaw + 180 }
+end
+
+-- The way an obstacle is jumped and a line is crossed lies on the ground
+-- under it as a white arrow: a shaft, and at its end the triangle the game
+-- shows over the next objective of a race. What is jumped from both sides has
+-- a triangle at both ends. The arrows are for who builds the course: they
+-- are shown to who is on foot and hidden from a rider, see `show_arrows`.
+local spawn_arrow, move_arrow, show_arrow
+do
+    -- The game's triangle is flat, has its point at -Y and is seen from both
+    -- sides. `point` and `back` are how far it reaches from its middle, in cm.
+    local HEAD = { asset = "/Game/Blueprints/Races/Objectives/ChevronArrow", point = 32.6, back = 26.0 }
+    local HEAD_SCALE = 0.9
+    local SHAFT_ASSET = "/Engine/BasicShapes/Plane" -- 1 m by 1 m, flat, seen from above
+    local SHAFT_WIDTH = 24 -- cm
+    -- The material that the green of the game's triangle is made of
+    -- (MI_RaceArrow, through MI_EmissiveMaterial, which tints it green): by
+    -- itself it is white, and not lit as the green isn't.
+    local COLOUR_ASSET = "/Game/Art/Materials/M_Widget3DPassThrough_EyeAdaptiation"
+    local REACH = 100     -- cm from the middle of the arrow to its point
+    local OVER_GROUND = 5 -- cm, so that the sand doesn't cover it
+
+    -- The parts of the arrow at `place`, each with where it lies:
+    -- { mesh, x, y, z, yaw, scale }.
+    local function parts_at(place, both)
+        local heading = math.rad(place.yaw)
+        local forward_x, forward_y = math.cos(heading), math.sin(heading)
+        local parts = {}
+        local function part(mesh, along, yaw, scale)
+            parts[#parts + 1] = {
+                mesh = mesh, scale = scale,
+                x = place.x + forward_x * along, y = place.y + forward_y * along,
+                z = place.z + OVER_GROUND, yaw = place.yaw + yaw,
+            }
+        end
+        -- The shaft ends a little under the triangle.
+        local inner = REACH - (HEAD.point + HEAD.back) * HEAD_SCALE + 2
+        local from = both and -inner or -REACH
+        local head = { X = HEAD_SCALE, Y = HEAD_SCALE, Z = 1 }
+        part("shaft", (from + inner) / 2, 0, { X = (inner - from) / 100, Y = SHAFT_WIDTH / 100, Z = 1 })
+        part("head", REACH - HEAD.point * HEAD_SCALE, 90, head)
+        if both then part("head", HEAD.point * HEAD_SCALE - REACH, -90, head) end
+        return parts
+    end
+
+    local function spawn_part(world, part, meshes, keep, hidden)
+        local class = StaticFindObject("/Script/Engine.StaticMeshActor")
+        local mesh = meshes[part.mesh]
+        if not valid(class) or not mesh then return nil end
+        local actor = spawn(world, class, part)
+        if not valid(actor) then return nil end
+        keep(actor)
+        if hidden then actor:SetActorHiddenInGame(true) end
+        -- Nothing walks into it, and who looks for the ground doesn't find it.
+        actor:SetActorEnableCollision(false)
+        local component = actor.StaticMeshComponent
+        component:SetMobility(MOVABLE)
+        component:SetStaticMesh(mesh)
+        if meshes.colour then component:SetMaterial(0, meshes.colour) end
+        actor:SetActorScale3D(part.scale)
+        -- It is a marking: without a shadow, and hoofprints don't lie on it.
+        try("the shadow of an arrow", function() component:SetCastShadow(false) end)
+        try("an arrow without marks on it", function() component:SetReceivesDecals(false) end)
+        return actor
+    end
+
+    -- Puts the arrow of what stands at `place` on the ground, `hidden` or to
+    -- be seen. `keep` is given every actor of it, to take it away with the
+    -- course.
+    function spawn_arrow(world, place, both, keep, hidden)
+        local colour = load_object(COLOUR_ASSET)
+        -- Without the white, the shaft would be grey: the triangle alone says
+        -- it then, in the game's green.
+        local meshes = { head = load_object(HEAD.asset), shaft = colour and load_object(SHAFT_ASSET), colour = colour }
+        local arrow = { both = both, actors = {} }
+        for index, part in ipairs(parts_at(place, both)) do
+            arrow.actors[index] = try("an arrow on the ground", function() return spawn_part(world, part, meshes, keep, hidden) end) or false
+        end
+        return arrow
+    end
+
+    -- Moves an arrow to where what it belongs to stands now.
+    function move_arrow(arrow, place)
+        if not arrow then return end
+        for index, part in ipairs(parts_at(place, arrow.both)) do move_actor(arrow.actors[index], part) end
+    end
+
+    -- Shows an arrow or hides it.
+    function show_arrow(arrow, shown)
+        for _, actor in ipairs(arrow.actors) do
+            if valid(actor) then actor:SetActorHiddenInGame(not shown) end
+        end
+    end
 end
 
 -- Builds the width and the height of an obstacle from its parts, as the game
@@ -706,10 +970,17 @@ local function build_course(origin)
     local world = UEHelpers.GetWorld()
     if not valid(world) then return false, "there is no world yet" end
 
-    local result = { world = world, actors = {}, obstacles = {} }
+    -- The arrows on the ground are shown to who is on foot now, see `show_arrows`.
+    local _, riding = get_subject()
+    local result = { world = world, actors = {}, obstacles = {}, arrows = {}, arrows_shown = riding == false }
     local function keep(actor)
         if valid(actor) then result.actors[#result.actors + 1] = actor end
         return actor
+    end
+    local function arrow(place, both)
+        local made = spawn_arrow(world, place, both, keep, not result.arrows_shown)
+        result.arrows[#result.arrows + 1] = made
+        return made
     end
 
     for index, obstacle in ipairs(course.obstacles) do
@@ -722,28 +993,27 @@ local function build_course(origin)
             clear_course()
             return false, "the obstacles of the game couldn't be put into the world, see UE4SS.log"
         end
-        result.obstacles[index] = { actor = actor, line = make_line(place, obstacle.width), both = obstacle.both, place = place }
-        -- Its number, on the side it is jumped from.
-        local heading = math.rad(place.yaw)
+        local entry = { actor = actor, line = make_line(place, obstacle.width), both = obstacle.both, place = place, height = obstacle.height }
+        result.obstacles[index] = entry
         try("the numbers of the obstacles", function()
-            keep(spawn_label(world, {
-                x = place.x - math.sin(heading) * (obstacle.width * 50 + 40),
-                y = place.y + math.cos(heading) * (obstacle.width * 50 + 40),
-                z = place.z + obstacle.height * 100 + 90,
-                yaw = place.yaw + 180,
-            }, tostring(index), 70))
+            entry.label = keep(spawn_label(world, number_place(place, obstacle), tostring(index), 70))
         end)
+        entry.arrow = arrow(place, obstacle.both)
     end
 
+    result.lines = {}
     for key, asset in pairs({ start = START_ASSET, finish = FINISH_ASSET }) do
         local line = course[key]
         local place = to_world(origin, line.x, line.y, line.rotation)
         place.z = ground_at(world, place)
         result[key] = make_line(place, line.width)
+        local entry = { place = place }
+        result.lines[key] = entry
         local class = load_class(asset)
         if class then
             local actor = keep(spawn(world, class, place))
             if valid(actor) then
+                entry.actor = actor
                 local scale = { X = 1, Y = line.width / GATE_WIDTH, Z = 1 }
                 actor:SetActorScale3D(scale)
                 keep_arrow(actor, scale)
@@ -751,12 +1021,22 @@ local function build_course(origin)
             end
         end
         try("the signs of the lines", function()
-            keep(spawn_label(world, { x = place.x, y = place.y, z = place.z + 260, yaw = place.yaw + 180 }, key == "start" and "START" or "FINISH", 50))
+            entry.label = keep(spawn_label(world, sign_place(place), key == "start" and "START" or "FINISH", 50))
         end)
+        entry.arrow = arrow(place, false)
     end
 
     built = result
     return true
+end
+
+-- Shows the arrows on the ground, or hides them: they say how the course is
+-- built, to who is on foot, and a rider has the game's arrow over what is
+-- next instead.
+local function show_arrows(shown)
+    if built.arrows_shown == shown then return end
+    built.arrows_shown = shown
+    for _, arrow in ipairs(built.arrows) do show_arrow(arrow, shown) end
 end
 
 -- Puts the game's arrow of the objective that is next over `actor`, and takes
@@ -847,10 +1127,12 @@ local function leave()
     give_up("The round was left.")
 end
 
--- The obstacle that is next in the round. The start and the finish have no
--- arrow.
+-- What has the game's arrow over it: the obstacle that is next in the round,
+-- where the start and the finish have none, and without a round what the
+-- editor is about.
 local function next_objective()
-    local obstacle = run and built.obstacles[run.next]
+    if not run then return aimed end
+    local obstacle = built.obstacles[run.next]
     return obstacle and obstacle.actor or nil
 end
 
@@ -875,30 +1157,33 @@ end
 local hooked = false
 local hook_tried_at = -100
 
-local board_tick, rebuild -- further down
+local board_tick, editor_tick, rebuild -- further down
 
 -- Whether this place of the world is outside of the measured arena. The arena
 -- was measured with the horse in its corners, which is not to the centimetre.
 local ARENA_MARGIN = 200 -- cm
-local function left_arena(x, y)
+local function left_arena(x, y, margin)
+    margin = margin or ARENA_MARGIN
     if not arena or course.temporary then return false end -- not measured, or `esj test`, which stands anywhere
     local heading = math.rad(anchor.yaw)
     local dx, dy = x - anchor.x, y - anchor.y
     local up = dx * math.cos(heading) + dy * math.sin(heading)
     local right = dy * math.cos(heading) - dx * math.sin(heading)
-    return math.abs(right) > arena.width * 50 + ARENA_MARGIN or math.abs(up) > arena.length * 50 + ARENA_MARGIN
+    return math.abs(right) > arena.width * 50 + margin or math.abs(up) > arena.length * 50 + margin
 end
 
 local function tick()
     board_tick()
     if display and not valid(display.widget) then close_display() end -- gone with the map
-    if not built then return rebuild() end
-    if not valid(built.world) or not valid(built.actors[1]) then
+    if built and (not valid(built.world) or not valid(built.actors[1])) then
         -- The map was left: what stood in it is gone with it.
         close_display()
+        put_back()
         built, run, last = nil, nil, nil
-        return log("The course is gone with the map. It is built again when you are back at the arena.")
+        log("The course is gone with the map. It is built again when you are back at the arena.")
     end
+    editor_tick()
+    if not built then return rebuild() end
     local subject, riding, mount = get_subject()
     if not subject then
         last = nil
@@ -907,6 +1192,7 @@ local function tick()
     local now = game_time(built.world)
     local location = subject:K2_GetActorLocation()
     local x, y = location.X, location.Y
+    show_arrows(not riding)
 
     if not hooked and now - hook_tried_at > 5 then
         hook_tried_at = now
@@ -969,8 +1255,9 @@ local function tick()
             return direction, last.time + (now - last.time) * fraction
         end
 
+        -- A round is ridden over obstacles: a course without one has none.
         local direction, at = crossed(built.start, 0)
-        if direction == 1 and riding and (not run or run.next == 1) and not try("looking for a race of the game", in_race) then
+        if direction == 1 and riding and #built.obstacles > 0 and (not run or run.next == 1) and not try("looking for a race of the game", in_race) then
             run = { started = at, next = 1, knockdowns = 0, refusals = 0, refused_at = -100 }
             close_display() -- of the round before
             open_display(course.title)
@@ -1033,12 +1320,17 @@ end
 
 local function show()
     if not course then return false, "no course is chosen: that is done at the race board at the arena" end
+    put_back()
     run, last = nil, nil
     return build_course(anchor)
 end
 
--- The courses in the courses folder of the mod, by the names they were given
--- in the designer: { name = of the file, title = of the course }.
+-- UE4SS may list the folders of the game as they were when the game started:
+-- the courses that were made and deleted since then are remembered here.
+local made, deleted = {}, {}
+
+-- The courses in the courses folder of the mod, by the names they were
+-- given: { name = of the file, title = of the course }.
 local function list_courses()
     local names = {}
     -- UE4SS lists the folders of the game; the one of the mod is found in there.
@@ -1055,14 +1347,21 @@ local function list_courses()
             listing:close()
         end)
     end
+    local listed = {}
+    for _, file_name in ipairs(names) do listed[file_name:lower()] = true end
+    for name in pairs(made) do
+        if not listed[name .. ".json"] then names[#names + 1] = name .. ".json" end
+    end
     local courses = {}
     for _, file_name in ipairs(names) do
-        local name = file_name:match("^([%w_%-]+)%.json$")
-        local ok, result = pcall(read_course, name)
-        if ok then
-            courses[#courses + 1] = { name = name, title = result.title }
-        elseif name then
-            log_once(file_name .. " is no course: " .. tostring(result))
+        local name = file_name:match("^([A-Za-z0-9_%-]+)%.json$")
+        if name and not deleted[name:lower()] then
+            local ok, result = pcall(read_course, name)
+            if ok then
+                courses[#courses + 1] = { name = name, title = result.title }
+            else
+                log_once(file_name .. " is no course: " .. tostring(result))
+            end
         end
         if #courses == 40 then break end
     end
@@ -1118,9 +1417,23 @@ end
 
 -- Takes the course away, and doesn't bring it back.
 local function drop_course()
+    put_back()
     clear_course()
     course, course_name, run = nil, nil, nil
     save_settings()
+end
+
+-- After a change of the course: a round over what it was is over, its file is
+-- written and it is built again. Returns what to say if that didn't work.
+local function course_changed()
+    if run then give_up("The course was changed: the round is over.") end
+    last = nil
+    local written, problem = write_course(course)
+    if not written then log("The course can't be saved: " .. tostring(problem)) end
+    local ok, build_problem = build_course(anchor)
+    if not ok then return "The course can't be built: " .. tostring(build_problem) .. "." end
+    if not written then return "The course can't be saved: " .. tostring(problem) .. "." end
+    return nil
 end
 
 -- The course of the last time is built when the player is at the arena: after
@@ -1138,203 +1451,1049 @@ rebuild = function()
 end
 
 ---------------------------------------------------------------------------
--- The board: where a course is chosen
+-- The menus
+--
+-- Every menu of the mod is the game's own message box, with parts of the
+-- game in the place of its message: its buttons, the headers of its
+-- settings, its text field for a name, and the text of the box itself. What
+-- is clicked is done on the next tick, not from inside of the function of
+-- the game that says so.
+--
+-- What a menu leads to is shown in the same box, which closes by its own
+-- button or when there is nothing more to show. A box isn't closed to open
+-- the next one: the game fades a box out, and one that is opened in that
+-- time is put on top of it and brings it back when it closes itself
+-- (HandleActiveIndexChanged of the game's CommonActivatableWidgetContainerBase
+-- only takes away what is above the box that is shown). For the same
+-- reason, the box's own second button isn't used: the game closes the box
+-- after it, before UE4SS says that it was pressed.
+---------------------------------------------------------------------------
+
+local TITLE = "Show jumping"
+local menu = nil -- the message box while it is open: { popup, address, size_box, message, actions, field, accept, changed }
+local show_message, show_list, choose, show_question, show_field, open, menu_tick, menu_leaving
+
+-- In a block, as the board and the editor below: Lua allows a file 200 local
+-- variables at a time, and what is only used in here doesn't count outside.
+do
+    local POPUP_ASSET = "/Game/UserInterface/Widgets/General/WBP_Warning_Popup"
+    local POPUP_FUNCTIONS = POPUP_ASSET .. ".WBP_Warning_Popup_C:"
+    local BUTTON_ASSET = "/Game/UserInterface/Widgets/General/WBP_General_Button"
+    local BUTTON_CLICKED = BUTTON_ASSET .. ".WBP_General_Button_C:BndEvt__WBP_General_Button_GeneralButton_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature"
+    local FIELD_ASSET = "/Game/UserInterface/Widgets/General/WBP_General_InputField"
+    local FIELD_ENTERED = FIELD_ASSET .. ".WBP_General_InputField_C:BndEvt__WBP_General_InputField_Field_Input_K2Node_ComponentBoundEvent_0_OnEditableTextCommittedEvent__DelegateSignature"
+    -- The header over a part of the game's settings: its gold text over a line.
+    local HEADER_ASSET = "/Game/UserInterface/Widgets/Menus/SettingsWidgets/WBP_Settings_Divider"
+    local ENTER = 1 -- ETextCommit: the text was entered with the Enter key
+    local PLAIN = { R = 0.896, G = 0.855, B = 0.753, A = 1.0 } -- the colour of the game's headers
+    -- What the background of a button of a list is multiplied with. The game's
+    -- own is its picture times (0.79, 0.79, 1.0, 0.62), a grey: these make it
+    -- the teal of the game's START RACE, for what is set now, and the red of
+    -- the game's buttons for what can't be undone.
+    local BUTTON_COLOURS = {
+        current = { R = 0.0, G = 1.05, B = 1.0, A = 1.38 },
+        warning = { R = 1.27, G = 0.16, B = 0.135, A = 1.38 },
+    }
+    local LIST_HEIGHT = 560 -- of the 1080 of the screen: a longer list is scrolled
+    -- The game takes a box that closes off the screen in 0.4 s, the
+    -- TransitionDuration of its layer of message boxes, and a little more.
+    local GONE_AFTER = 0.5
+
+    local chosen = nil     -- what was clicked or entered: a function that is run on the next tick
+    local closed_at = -100 -- when the last box of the mod closed, by os.clock
+
+    -- Puts the message box back as the game expects it: it uses it again.
+    local function restore_menu()
+        local closed = menu
+        menu = nil
+        if not closed then return end
+        closed_at = os.clock()
+        try("restoring the message box", function()
+            closed.size_box:SetContent(closed.message)
+            closed.size_box:ClearMaxDesiredHeight()
+            closed.popup.Button_OK:SetVisibility(VISIBLE)
+        end)
+    end
+
+    local function close_menu()
+        local popup = menu and menu.popup
+        -- The game says that it closed, which puts it back.
+        if valid(popup) then try("closing the message box", function() popup:DeactivateWidget() end) end
+        restore_menu()
+    end
+
+    -- Whether the game is still taking the last box of the mod off the screen:
+    -- no menu is opened in that time, see above.
+    function menu_leaving()
+        return menu == nil and os.clock() - closed_at < GONE_AFTER
+    end
+
+    -- What the text field of the message box says: asked from the game's
+    -- widget, and from the field in it if that one doesn't say.
+    local function entered()
+        local field = menu and menu.field
+        if not valid(field) then return nil end
+        return try("reading the text field", function() return field:GetInputText():ToString() end)
+            or try("reading the text in the field", function() return field.Field_Input:GetText():ToString() end)
+    end
+
+    -- Shows a message in the game's message box, with the button to close it
+    -- only. The box is opened if it isn't open; what it showed is replaced.
+    function show_message(title, text)
+        if not (menu and valid(menu.popup)) then
+            menu = nil
+            local layout = FindFirstOf("WBP_OverallUILayout_C")
+            local popup_class = load_class(POPUP_ASSET)
+            if not valid(layout) or not popup_class then error("the menus of the game aren't there", 0) end
+            listen(POPUP_FUNCTIONS .. "BP_OnDeactivated", function(popup)
+                if menu and is_object(popup, menu.address) then restore_menu() end
+            end)
+            local popup = layout["Push Modal"](layout, popup_class)
+            if not valid(popup) then error("the game didn't open its message box", 0) end
+            local message = popup.Text_Message
+            menu = { popup = popup, address = popup:GetAddress(), message = message, size_box = message:GetParent() }
+        end
+        local popup = menu.popup
+        menu.actions, menu.field, menu.field_address, menu.accept, menu.focus_at, menu.changed = {}, nil, nil, nil, nil, true
+        popup["Set Content"](popup, make_text(title), make_text(text or ""))
+        popup["Set Decline Button"](popup, make_text("Close"), PLAIN)
+        popup.Button_OK:SetVisibility(COLLAPSED)
+        menu.size_box:SetContent(menu.message)
+        try("the height of the message box", function() menu.size_box:ClearMaxDesiredHeight() end)
+        return popup
+    end
+
+    -- A list in the message box, of parts of the game. An entry is one of:
+    --   { what a button says, what it does, colour = one of BUTTON_COLOURS or nil };
+    --     a button that would do nothing isn't shown
+    --   { header = what the game's header over a part of the list says }
+    --   { note = what the text of the message box says, at this place of the list }
+    --   { widget = another part of the game, as its text field }
+    function show_list(title, entries)
+        local note
+        for _, entry in ipairs(entries) do note = note or entry.note end
+        local popup = show_message(title, note)
+        local button_class = load_class(BUTTON_ASSET)
+        local header_class = load_class(HEADER_ASSET) -- without it, the list has no headers
+        local library = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+        local list = StaticConstructObject(StaticFindObject("/Script/UMG.ScrollBox"), popup.WidgetTree)
+        if not button_class or not valid(library) or not valid(list) then error("the buttons of the game aren't there", 0) end
+        listen(BUTTON_CLICKED, function(button)
+            if not menu then return end
+            local ok, object = pcall(function() return button:get() end)
+            if ok and valid(object) then chosen = menu.actions[object:GetAddress()] or chosen end
+        end)
+        local world, controller = UEHelpers.GetWorld(), get_controller()
+        local headers = {}
+        for index, entry in ipairs(entries) do
+            local over = index == 1 and 0 or 14 -- the space over what isn't a button
+            if entry.header then
+                local header = header_class and library:Create(world, header_class, controller)
+                if valid(header) then
+                    local text = make_text(entry.header)
+                    -- The game's header writes its `Label` when it gets on the screen.
+                    try("the text of a header", function() header.Label = text end)
+                    local slot = list:AddChild(header)
+                    try("the space over a header", function() slot:SetPadding({ Left = 0, Top = over, Right = 0, Bottom = 4 }) end)
+                    headers[#headers + 1] = { widget = header, text = text }
+                end
+            elseif entry.note then
+                -- A panel takes what it is given out of where it was: the box gets
+                -- its text back when it closes.
+                try("the text in the list", function()
+                    list:AddChild(menu.message):SetPadding({ Left = 0, Top = over, Right = 0, Bottom = 14 - over })
+                end)
+            elseif entry.widget then
+                local slot = list:AddChild(entry.widget)
+                try("the space around a part of the list", function() slot:SetPadding({ Left = 0, Top = 5, Right = 0, Bottom = 5 }) end)
+            elseif entry[2] then
+                local button = library:Create(world, button_class, controller)
+                if valid(button) then
+                    button["EXTERNAL Set Button Text"](button, make_text(entry[1]))
+                    try("the width of a button", function() button.WidgetTree.RootWidget:SetWidthOverride(520) end)
+                    local colour = BUTTON_COLOURS[entry.colour]
+                    if colour then try("the colour of a button", function() button.GeneralButton:SetBackgroundColor(colour) end) end
+                    local slot = list:AddChild(button)
+                    try("the space between buttons", function() slot:SetPadding({ Left = 0, Top = 5, Right = 0, Bottom = 5 }) end)
+                    menu.actions[button:GetAddress()] = entry[2]
+                end
+            end
+        end
+        menu.size_box:SetContent(list)
+        -- Said again now that they are on the screen, should one not have kept it.
+        for _, header in ipairs(headers) do
+            try("the text of a header", function() header.widget:SetLabel(header.text) end)
+        end
+        try("the height of the list", function() menu.size_box:SetMaxDesiredHeight(LIST_HEIGHT) end)
+    end
+
+    -- A list to choose one of `values` from, written by `name`. The one that is
+    -- set now says so and has the colour for it. `back` shows the menu this
+    -- came from, for a list that has a button for that.
+    function choose(title, values, current, name, apply, back)
+        local entries = {}
+        for index, value in ipairs(values) do
+            local now = value == current
+            entries[index] = { name(value) .. (now and "  (now)" or ""), function() return apply(value) end, colour = now and "current" or nil }
+        end
+        if back then entries[#entries + 1] = { "Back", back } end
+        show_list(title, entries)
+    end
+
+    -- A question in the message box. Under it, the button that does `action`,
+    -- with `label` on it and in `colour` of BUTTON_COLOURS, and the one that
+    -- shows the menu this came from.
+    function show_question(title, text, label, colour, action, back)
+        show_list(title, { { note = text }, { label, action, colour = colour }, { "Back", back } })
+    end
+
+    -- The game's text field in the message box, with `value` in it. The Enter
+    -- key and the button with `label` give what it says to `action`; another
+    -- button shows the menu this came from.
+    function show_field(title, value, label, action, back)
+        local class = load_class(FIELD_ASSET)
+        local library = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+        if not class or not valid(library) then error("the text field of the game isn't there", 0) end
+        local field = library:Create(UEHelpers.GetWorld(), class, get_controller())
+        if not valid(field) then error("the text field of the game can't be made", 0) end
+        listen(FIELD_ENTERED, function(context, _, method)
+            if not menu or not menu.accept or not is_object(context, menu.field_address) then return end
+            local ok, how = pcall(function() return method:get() end)
+            if ok and how == ENTER then chosen = menu.accept end
+        end)
+        -- What the empty field says; the game's is "Header".
+        try("the hint of the text field", function() field.ButtonVariable = make_text("Name of the course") end)
+        -- What the field says is read when this is done, on the next tick.
+        local function accept() return action(entered()) end
+        show_list(title, { { widget = field }, { label, accept }, { "Back", back } })
+        if value then try("the text of the field", function() field["Set Text"](field, make_text(value)) end) end
+        menu.field, menu.field_address, menu.accept = field, field:GetAddress(), accept
+        menu.focus_at = os.clock() + 0.2 -- once the game has put the box on the screen
+    end
+
+    -- Shows a menu with one of the functions above. One that can't be shown
+    -- isn't left half open.
+    function open(show_menu, ...)
+        local ok, problem = pcall(show_menu, ...)
+        if ok then return true end
+        close_menu()
+        log("The menu can't be shown: " .. tostring(problem))
+        return false
+    end
+
+    function menu_tick()
+        if menu and menu.focus_at and os.clock() >= menu.focus_at then
+            menu.focus_at = nil
+            -- So that a name is typed without a click into the field first. With
+            -- a gamepad, the game makes the field one that can't be typed in.
+            if valid(menu.field) then
+                try("the cursor in the text field", function() menu.field.Field_Input:SetKeyboardFocus() end)
+            end
+        end
+        if not chosen then return end
+        local action = chosen
+        chosen = nil
+        if menu then menu.changed = false end
+        -- What an action returns is said. One that says something or shows the
+        -- next menu leaves the box open; after any other one it is closed.
+        local ok, said = pcall(action)
+        if not ok then
+            log("That didn't work: " .. tostring(said))
+            said = "That didn't work, see UE4SS.log."
+        end
+        if type(said) == "string" then
+            open(show_message, TITLE, said)
+        elseif not (menu and menu.changed) then
+            close_menu()
+        end
+    end
+end
+
+---------------------------------------------------------------------------
+-- The board: where a course is chosen, made, renamed and deleted
 --
 -- The race board next to the arena gets a second point to interact with, on
 -- its right. It is an actor of the game's own board whose board isn't shown:
 -- it brings the game's prompt and the functions of the game that say when it
--- was used. The list of courses is the game's own message box, with the
--- game's own buttons in the place of the message.
+-- was used.
 ---------------------------------------------------------------------------
 
-local BOARD_ASSET = "/Game/Blueprints/Races/BP_RaceStartBoard"
-local BOARD_FUNCTIONS = BOARD_ASSET .. ".BP_RaceStartBoard_C:"
-local POPUP_ASSET = "/Game/UserInterface/Widgets/General/WBP_Warning_Popup"
-local POPUP_CLOSED = POPUP_ASSET .. ".WBP_Warning_Popup_C:BP_OnDeactivated"
-local BUTTON_ASSET = "/Game/UserInterface/Widgets/General/WBP_General_Button"
-local BUTTON_CLICKED = BUTTON_ASSET .. ".WBP_General_Button_C:BndEvt__WBP_General_Button_GeneralButton_K2Node_ComponentBoundEvent_0_OnButtonClickedEvent__DelegateSignature"
-local BOARD_RANGE = 30000 -- cm around the middle of the arena
--- Where the point is on the board, in its own axes: the game's own point is
--- at X = -40, on the left for who stands in front of it.
-local POINT_PLACE = { X = 95.0, Y = 5.0, Z = 110.0 }
-local CLOSE_COLOUR = { R = 0.896, G = 0.855, B = 0.753, A = 1.0 } -- of the game's headers
-
 local point = nil        -- { actor, address, distance } the second point of the board
-local menu = nil         -- { popup, address, size_box, message, actions = { [address of a button] = function } }
+local tool = nil         -- the point that goes with the player in the arena, see the editor
 local menu_wanted = false
-local chosen = nil       -- the action of the button that was clicked
-local board_looked = -100
+local spawn_board
 
--- The race board that is nearest to the middle of the arena.
-local function find_board()
-    local boards = FindAllOf("BP_RaceStartBoard_C")
-    local best, best_distance
-    for _, board in ipairs(boards or {}) do
-        if valid(board) and not (point and board:GetAddress() == point.address) then
-            local location = board:K2_GetActorLocation()
-            local distance = math.sqrt((location.X - anchor.x) ^ 2 + (location.Y - anchor.y) ^ 2)
-            if distance < BOARD_RANGE and (not best or distance < best_distance) then best, best_distance = board, distance end
+do
+    local BOARD_ASSET = "/Game/Blueprints/Races/BP_RaceStartBoard"
+    local BOARD_FUNCTIONS = BOARD_ASSET .. ".BP_RaceStartBoard_C:"
+    local BOARD_RANGE = 30000 -- cm around the middle of the arena
+    -- Where the point is on the board, in its own axes: the game's own point is
+    -- at X = -40, on the left for who stands in front of it.
+    local POINT_PLACE = { X = 95.0, Y = 5.0, Z = 110.0 }
+    -- The rules of a course: what the menu calls them and the values it offers.
+    local RULE_MENU = {
+        { key = "time_allowed", name = "Time allowed", unit = " s", values = { 30, 45, 60, 75, 90, 105, 120, 150, 180, 240, 300 } },
+        { key = "knockdown", name = "Faults for a knockdown", unit = "", values = { 0, 1, 2, 3, 4, 5, 6, 8, 10 } },
+        { key = "refusal", name = "Faults for a refusal", unit = "", values = { 0, 1, 2, 3, 4, 5, 6, 8, 10 } },
+        { key = "refusals_to_eliminate", name = "Refusals that eliminate", unit = "", values = { 1, 2, 3, 4, 5 } },
+        { key = "time_fault_seconds", name = "One time fault per started", unit = " s", values = { 0.5, 1, 2, 3, 4, 5, 10 } },
+    }
+    -- The page of the board that says how the mod is used: the one place for
+    -- that, the menus themselves say nothing of it. The text of the game's
+    -- message box is rich text with the styles of the game's TutorialText:
+    -- `Highlight` is the bold white it uses in its own messages, and a line
+    -- ends as it does there.
+    local HOW_TITLE = "How it works"
+    local HOW_IT_WORKS = table.concat({
+        "<Highlight>Riding a round</>",
+        "Choose a course at this board. Ride through the start, jump the obstacles in the order of their numbers and ride through the finish. "
+            .. "The arrow of the game is over the obstacle that is next.",
+        "A knockdown, a refusal and every started stretch of time over the time allowed give faults. Too many refusals eliminate you. "
+            .. "Rules at this board sets all of that for the course in the arena. If you leave the arena, the round is over.",
+        "",
+        "<Highlight>Building a course</>",
+        "New course at this board puts a start and a finish into the arena. Get off your horse, walk into the arena and look at the ground near you: "
+            .. "the key to interact places an obstacle. You carry it until the same key sets it down.",
+        "Look at an obstacle, the start or the finish to move or change it. Number in the menu of an obstacle is its place in the order.",
+        "An obstacle is jumped the way you look when you set it down: the white arrow on the ground shows it.",
+        "Every change is saved at once.",
+    }, "\r\n")
+
+    local board_looked = -100
+    local show_courses
+
+    -- A board says whether it can be used and that it was. The points of the mod
+    -- are boards of the game: both are listened to.
+    local function listen_to_boards()
+        if not load_class(BOARD_ASSET) then return false end
+        local function address_of(context)
+            local ok, object = pcall(function() return context:get() end)
+            return ok and valid(object) and object:GetAddress() or nil
         end
+        local can = listen(BOARD_FUNCTIONS .. "CanInteract", function(context)
+            -- A board without a race says no. What is returned here replaces that;
+            -- the parameters are the controller and who interacts, not the answer.
+            local address = address_of(context)
+            if not address then return end
+            if point and address == point.address then return true end
+            if tool and tool.usable and address == tool.address then return true end
+        end)
+        local used = listen(BOARD_FUNCTIONS .. "OnClientInteraction", function(context)
+            local address = address_of(context)
+            if not address then return end
+            if point and address == point.address then menu_wanted = true end
+            if tool and tool.usable and address == tool.address then tool.used = true end
+        end)
+        return can and used
     end
-    return best, best_distance
-end
 
-local function spawn_point(board, distance)
-    local world = UEHelpers.GetWorld()
-    local class = load_class(BOARD_ASSET)
-    if not valid(world) or not class then return end
-    local location, rotation = board:K2_GetActorLocation(), board:K2_GetActorRotation()
-    local actor = world:SpawnActor(class, { X = location.X, Y = location.Y, Z = location.Z },
-        { Pitch = rotation.Pitch, Yaw = rotation.Yaw, Roll = rotation.Roll })
-    if not valid(actor) then return log_once("The point at the race board can't be put into the world.") end
-    point = { actor = actor, address = actor:GetAddress(), distance = distance }
-    try("the size of the board", function() actor:SetActorScale3D(board:GetActorScale3D()) end)
-    -- Only the point is wanted: no second board to see or to walk into.
-    try("hiding the second board", function()
-        actor.SM_InformationBoard_Races_A:SetVisibility(false, false)
-        actor.SM_InformationBoard_Races_A:SetCollisionEnabled(0)
-        actor.BlockHorse:SetCollisionEnabled(0)
-    end)
-    try("the place of the point", function()
-        actor.Interactable:K2_SetRelativeLocation(POINT_PLACE, false, {}, true)
-    end)
-    try("the name of the point", function()
-        actor.Interactable:SetInteractionNameText(make_text("Show jumping"))
-        actor.Interactable:SetInteractionActionText(make_text("Choose course"))
-    end)
-    log(string.format("The point to choose a course is at the race board %.0f m from the middle of the arena.", distance / 100))
-end
-
--- Puts the message box back as the game expects it: it uses it again.
-local function restore_menu()
-    local closed = menu
-    menu = nil
-    if not closed then return end
-    try("restoring the message box", function()
-        closed.size_box:SetContent(closed.message)
-        closed.size_box:ClearMaxDesiredHeight()
-        closed.popup.Button_OK:SetVisibility(0)
-    end)
-end
-
-local function open_menu()
-    if menu and valid(menu.popup) then return end
-    menu = nil
-    local layout = FindFirstOf("WBP_OverallUILayout_C")
-    local popup_class, button_class = load_class(POPUP_ASSET), load_class(BUTTON_ASSET)
-    local library = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
-    if not valid(layout) or not popup_class or not button_class or not valid(library) then
-        error("the menus of the game aren't there", 0)
+    -- A board of the game that is only a point to interact with: no second
+    -- board to see or to walk into.
+    function spawn_board(location, rotation)
+        local world = UEHelpers.GetWorld()
+        local class = load_class(BOARD_ASSET)
+        if not valid(world) or not class or not listen_to_boards() then return nil end
+        local actor = world:SpawnActor(class, location, rotation)
+        if not valid(actor) then return nil end
+        try("hiding the board of a point", function()
+            actor.SM_InformationBoard_Races_A:SetVisibility(false, false)
+            actor.SM_InformationBoard_Races_A:SetCollisionEnabled(NO_COLLISION)
+            actor.BlockHorse:SetCollisionEnabled(NO_COLLISION)
+        end)
+        return actor
     end
-    listen(BUTTON_CLICKED, function(button)
-        if not menu then return end
-        local ok, object = pcall(function() return button:get() end)
-        if ok and valid(object) then chosen = menu.actions[object:GetAddress()] or chosen end
-    end)
-    listen(POPUP_CLOSED, function(popup)
-        if menu and is_object(popup, menu.address) then restore_menu() end
-    end)
 
-    local popup = layout["Push Modal"](layout, popup_class)
-    if not valid(popup) then error("the game didn't open its message box", 0) end
-    local message = popup.Text_Message
-    menu = { popup = popup, address = popup:GetAddress(), message = message, size_box = message:GetParent(), actions = {} }
-    popup["Set Content"](popup, make_text("Show jumping"), make_text(""))
-    popup["Set Decline Button"](popup, make_text("Close"), CLOSE_COLOUR)
-    popup.Button_OK:SetVisibility(1) -- collapsed
-
-    local list = StaticConstructObject(StaticFindObject("/Script/UMG.ScrollBox"), popup.WidgetTree)
-    if not valid(list) then error("no list", 0) end
-    local controller = get_controller()
-    local function add(title, action)
-        local button = library:Create(UEHelpers.GetWorld(), button_class, controller)
-        if not valid(button) then return end
-        button["EXTERNAL Set Button Text"](button, make_text(title))
-        try("the width of a button", function() button.WidgetTree.RootWidget:SetWidthOverride(520) end)
-        local slot = list:AddChild(button)
-        try("the space between buttons", function() slot:SetPadding({ Left = 0, Top = 5, Right = 0, Bottom = 5 }) end)
-        menu.actions[button:GetAddress()] = action
-    end
-    local courses = list_courses()
-    for _, entry in ipairs(courses) do
-        local current = built and course and course.name == entry.name
-        add(entry.title .. (current and "  (built)" or ""), function()
-            local ok, problem = load_course(entry.name)
-            if ok then
-                local warning = outside_arena()
-                if warning then log(warning) end
-                return nil
+    -- The race board that is nearest to the middle of the arena.
+    local function find_board()
+        local boards = FindAllOf("BP_RaceStartBoard_C")
+        local best, best_distance
+        for _, board in ipairs(boards or {}) do
+            local address = valid(board) and board:GetAddress()
+            if address and not (point and address == point.address) and not (tool and address == tool.address) then
+                local location = board:K2_GetActorLocation()
+                local distance = math.sqrt((location.X - anchor.x) ^ 2 + (location.Y - anchor.y) ^ 2)
+                if distance < BOARD_RANGE and (not best or distance < best_distance) then best, best_distance = board, distance end
             end
-            log("That didn't work: " .. tostring(problem))
-            return "That course can't be built: " .. tostring(problem) .. "."
+        end
+        return best, best_distance
+    end
+
+    local function spawn_point(board, distance)
+        local location, rotation = board:K2_GetActorLocation(), board:K2_GetActorRotation()
+        local actor = spawn_board({ X = location.X, Y = location.Y, Z = location.Z }, { Pitch = rotation.Pitch, Yaw = rotation.Yaw, Roll = rotation.Roll })
+        if not actor then return log_once("The point at the race board can't be put into the world.") end
+        point = { actor = actor, address = actor:GetAddress(), distance = distance }
+        try("the size of the board", function() actor:SetActorScale3D(board:GetActorScale3D()) end)
+        try("the place of the point", function()
+            actor.Interactable:K2_SetRelativeLocation(POINT_PLACE, false, {}, true)
         end)
+        try("the name of the point", function()
+            actor.Interactable:SetInteractionNameText(make_text(TITLE))
+            actor.Interactable:SetInteractionActionText(make_text("Choose course"))
+        end)
+        log(string.format("The point to choose a course is at the race board %.0f m from the middle of the arena.", distance / 100))
     end
-    if #courses == 0 then
-        popup["Set Message"](popup, make_text("There are no courses yet. Draw one in the designer and save it to the courses folder of the mod."))
-        return
+
+    local function choose_course(name)
+        local ok, problem = load_course(name)
+        if ok then
+            local warning = outside_arena()
+            if warning then log(warning) end
+            return nil
+        end
+        log("That didn't work: " .. tostring(problem))
+        return "That course can't be built: " .. tostring(problem) .. "."
     end
-    if course then add("No course", drop_course) end
-    menu.size_box:SetContent(list)
-    try("the height of the list", function() menu.size_box:SetMaxDesiredHeight(420) end)
+
+    -- A new course with the name that was entered: it is saved, chosen and
+    -- built, with a start and a finish and nothing in between yet.
+    local function create_course(text)
+        local title = clean_title(text)
+        if not title then return "A course needs a name." end
+        local fresh = new_course(free_name(title), title)
+        local written, problem = write_course(fresh)
+        if not written then return "The course can't be saved: " .. tostring(problem) .. "." end
+        made[fresh.name], deleted[fresh.name] = true, nil
+        course, course_name = fresh, fresh.name
+        save_settings()
+        local ok, build_problem = show()
+        if not ok then return "The course is saved, but it can't be built: " .. tostring(build_problem) .. "." end
+        return nil -- the box closes, as after a course was chosen
+    end
+
+    -- The course gets the name that was entered, and its file one that goes with it.
+    local function rename_course(text)
+        local title = clean_title(text)
+        if not title then return "A course needs a name." end
+        if not course or course.temporary then return nil end
+        local old_name, old_title = course.name, course.title
+        course.name, course.title = free_name(title, old_name), title
+        local written, problem = write_course(course)
+        if not written then
+            course.name, course.title = old_name, old_title
+            return "The course can't be renamed: " .. tostring(problem) .. "."
+        end
+        if course.name ~= old_name then
+            os.remove(course_path(old_name))
+            made[old_name:lower()], deleted[old_name:lower()] = nil, true
+            made[course.name], deleted[course.name] = true, nil
+            course_name = course.name
+            save_settings()
+        end
+        show_courses() -- with the new name in it
+    end
+
+    -- Deletes the course in the file of this name. The one that stands in the
+    -- arena is taken away with its file.
+    local function delete_course(name)
+        os.remove(course_path(name))
+        local file = io.open(course_path(name), "r")
+        if file then
+            file:close()
+            return "The file of the course can't be deleted."
+        end
+        made[name:lower()], deleted[name:lower()] = nil, true
+        if course and not course.temporary and course.name == name then drop_course() end
+        log("The course " .. name .. " was deleted.")
+        show_courses() -- without it
+    end
+
+    -- The rules of the course, each with the list of what it can be. A rule
+    -- that was changed is saved, and the rules are shown again.
+    local function show_rules()
+        if not course or course.temporary then return end
+        local entries = {}
+        for index, rule in ipairs(RULE_MENU) do
+            local function text(value) return string.format("%g%s", value, rule.unit) end
+            local current = course.rules[rule.key]
+            entries[index] = { rule.name .. ": " .. text(current), function()
+                -- A course of someone else may have another value: it is in the list too.
+                local values, listed = {}, false
+                for _, value in ipairs(rule.values) do
+                    values[#values + 1] = value
+                    listed = listed or value == current
+                end
+                if not listed then
+                    values[#values + 1] = current
+                    table.sort(values)
+                end
+                choose(rule.name, values, current, text, function(value)
+                    course.rules[rule.key] = value
+                    local written, problem = write_course(course)
+                    if not written then return "The course can't be saved: " .. tostring(problem) .. "." end
+                    show_rules()
+                end, show_rules)
+            end }
+        end
+        entries[#entries + 1] = { "Back", show_courses }
+        show_list("Rules of " .. course.title, entries)
+    end
+
+    -- Deleting has a menu of its own: every course, and each one asks before
+    -- it is gone.
+    local function show_delete()
+        local entries = { { header = "Delete which course?" } }
+        for _, entry in ipairs(list_courses()) do
+            entries[#entries + 1] = { entry.title, function()
+                show_question("Delete " .. entry.title, "The course and its file are deleted. That can't be undone.", "Delete", "warning",
+                    function() return delete_course(entry.name) end, show_delete)
+            end, colour = "warning" }
+        end
+        entries[#entries + 1] = { "Back", show_courses }
+        show_list("Delete a course", entries)
+    end
+
+    -- The menu of the board, in three parts under the game's headers: the
+    -- courses to choose from, what can be done with the one that is chosen,
+    -- and making and deleting courses.
+    show_courses = function()
+        local courses = list_courses()
+        local entries = {}
+        if #courses > 0 then entries[1] = { header = "Choose a course" } end
+        for _, entry in ipairs(courses) do
+            local current = built and course and course.name == entry.name
+            entries[#entries + 1] = { entry.title .. (current and "  (built)" or ""), function() return choose_course(entry.name) end,
+                colour = current and "current" or nil }
+        end
+        if course then
+            local title = course.title
+            entries[#entries + 1] = { header = (built and "In the arena: " or "Chosen: ") .. title }
+            if not course.temporary then
+                entries[#entries + 1] = { "Rename", function() show_field("Rename " .. title, title, "Rename", rename_course, show_courses) end }
+                entries[#entries + 1] = { "Rules", show_rules }
+            end
+            entries[#entries + 1] = { "Clear the arena", drop_course }
+        end
+        if #entries > 0 then entries[#entries + 1] = { header = "More" } end
+        entries[#entries + 1] = { "New course", function() show_field("New course", nil, "Create", create_course, show_courses) end }
+        entries[#entries + 1] = { HOW_TITLE, function() show_list(HOW_TITLE, { { note = HOW_IT_WORKS }, { "Back", show_courses } }) end }
+        if #courses > 0 then entries[#entries + 1] = { "Delete a course", show_delete, colour = "warning" } end
+        show_list(TITLE, entries)
+    end
+
+    board_tick = function()
+        -- What was asked for from inside of a function of the game is done here,
+        -- once the game is through with the last box.
+        if menu_wanted and not menu_leaving() then
+            menu_wanted = false
+            open(show_courses)
+        end
+        menu_tick()
+
+        if os.clock() - board_looked < 1 then return end
+        board_looked = os.clock()
+        if point and not valid(point.actor) then point = nil end -- gone with the map
+        if point or not get_subject() then return end
+        local board, distance = find_board()
+        if board then spawn_point(board, distance) end
+    end
 end
 
-board_tick = function()
-    -- What was asked for from inside of a function of the game is done here.
-    if menu_wanted then
-        menu_wanted = false
-        local ok, problem = pcall(open_menu)
-        if not ok then
-            restore_menu()
-            log("The list of courses can't be shown: " .. tostring(problem))
-        end
-    end
-    if chosen then
-        local action = chosen
-        chosen = nil
-        local opened = menu
-        local popup = opened and opened.popup
-        -- An action that didn't work returns what to say about it.
-        local ok, problem = pcall(action)
-        if not ok then
-            log("That didn't work: " .. tostring(problem))
-            problem = "That didn't work, see UE4SS.log."
-        end
-        -- It is said where the list was, and the message box stays open.
-        local said = problem and valid(popup) and try("saying what didn't work", function()
-            opened.actions = {}
-            opened.size_box:SetContent(opened.message)
-            opened.size_box:ClearMaxDesiredHeight()
-            popup["Set Message"](popup, make_text(problem))
-            return true
+---------------------------------------------------------------------------
+-- The editor: changing the course in the arena, on foot
+--
+-- A point to interact with goes with the player: one more board of the game
+-- that isn't shown, as at the race board. What it offers depends on what the
+-- player looks at, within 10 m of where they stand: to move, change or remove
+-- the obstacle or the line there, which has the game's arrow over it, and on
+-- the ground of the arena to place a new obstacle. Who looks at neither is
+-- offered nothing. What is moved is carried: it stays in front of the player and
+-- looks where they look until it is set down. Every change is written to
+-- the file of the course at once.
+--
+-- What is looked at is what the middle of the screen shows: the line from
+-- the camera along its view is followed to an obstacle or to the ground.
+-- That is the same in first and in third person, where the camera is behind
+-- the player and looks past their head: how far down someone looks says how
+-- far from them the ground is that they look at, wherever the camera is.
+--
+-- How the game picks the point that is meant (UpdateNearbyTargetsValues and
+-- UpdateFocusTarget of its InteractorComponent): a point counts within its
+-- range of 3 m around the character, over the ground, and of those that
+-- count, the one nearest to where the camera looks wins, as seen from the
+-- camera. (The game has limits of 10 and 25 degrees for that angle, but
+-- holds them against an angle in radians, which is never that large.) So
+-- this point is kept where the camera looks, in first and in third person,
+-- but 12 degrees under it: what the game itself offers there wins when it is
+-- looked at more closely than that, as a horse to mount.
+--
+-- A point that offers nothing says that it can't be used (CanInteract of its
+-- board): the game doesn't pick such a point (UpdateFocusTarget), and leaves
+-- it out when it looks for the points around the player, which it does four
+-- times a second (ShouldBeConsidered, FindNearbyTargets). Its card is hidden
+-- as well (SetHideWidget), which the game does at once.
+---------------------------------------------------------------------------
+
+do
+    local EDIT_RANGE = 30000   -- cm around the middle of the arena, for an arena that isn't measured
+    local POINT_AHEAD = 250    -- cm from the player, over the ground: where the point is
+    local POINT_UNDER = 12     -- degrees under where the camera looks
+    local POINT_HEIGHT = 80    -- cm over the ground: where the point is if the camera can't be asked
+    local CARRY_AHEAD = 300    -- cm in front of the player: where what is carried is
+    local GRID, TURN = 0.5, 15 -- metres and degrees of the drawing that what is carried keeps to
+    local EDGE = 0.5           -- metres from the edge of the arena that the middle of what is carried keeps
+    local NOT_MOUNTED = 1      -- EInteractionMountedOptions
+    local LINE_WIDTHS = { 2, 3, 4, 5, 6, 8, 10, 12 }
+    local LINES = { "start", "finish" }
+
+    local every_frame = false -- whether UE4SS calls `follow` on every frame
+    local tool_tried = -100
+
+    -- Where the player stands, on foot, where the camera looks and where it is.
+    local function view()
+        local controller = get_controller()
+        local character = controller and controller.PlayerCharacter
+        if not valid(character) then return nil end
+        local feet = feet_of(character)
+        try("the heading of the camera", function()
+            local rotation = controller.PlayerCameraManager:GetCameraRotation()
+            if type(rotation.Yaw) == "number" and type(rotation.Pitch) == "number" then feet.yaw, feet.pitch = rotation.Yaw, rotation.Pitch end
         end)
-        if not said then
-            if valid(popup) then try("closing the list", function() popup:DeactivateWidget() end) end
-            restore_menu()
+        try("the place of the camera", function()
+            local location = controller.PlayerCameraManager:GetCameraLocation()
+            if feet.pitch and type(location.X) == "number" then feet.camera = { x = location.X, y = location.Y, z = location.Z } end
+        end)
+        return feet
+    end
+
+    -- Where the point is: POINT_AHEAD from the player, where the camera looks
+    -- but for POINT_UNDER, see above.
+    local function point_place(feet)
+        local heading = math.rad(feet.yaw)
+        local forward_x, forward_y = math.cos(heading), math.sin(heading)
+        local camera = feet.camera
+        if not camera then return feet.x + forward_x * POINT_AHEAD, feet.y + forward_y * POINT_AHEAD, feet.z + POINT_HEIGHT end
+        -- How far along the view that is: in third person, the camera is behind the player.
+        local back_x, back_y = camera.x - feet.x, camera.y - feet.y
+        local along = back_x * forward_x + back_y * forward_y
+        local reach = math.sqrt(math.max(0, along ^ 2 - back_x ^ 2 - back_y ^ 2 + POINT_AHEAD ^ 2)) - along
+        local slope = math.tan(math.rad(math.max(-80, math.min(80, feet.pitch - POINT_UNDER))))
+        -- Not under the ground: nearer along the view instead.
+        if slope < 0 then reach = math.min(reach, (camera.z - feet.z - 10) / -slope) end
+        reach = math.max(reach, 1)
+        return camera.x + forward_x * reach, camera.y + forward_y * reach, camera.z + slope * reach
+    end
+
+    -- What the player looks at, see `looked_at` at the end of this block. In
+    -- a block of its own, as the editor itself: what is only used in here
+    -- doesn't count against the 200 local variables of the file.
+    local looked_at
+    do
+        local LOOK_RADIUS = 1000   -- cm around the player: what is looked at within it is offered
+        local LOOK_KEPT = 100      -- cm further for what is offered already: it doesn't flicker at the edge
+        local EYES = 160           -- cm over the ground: where the player looks from if the camera can't be asked,
+        local EYES_DOWN = -25      -- and how many degrees down
+        -- The box around what stands on a line, for whether it is looked at: the
+        -- game's posts with their flags are 33 cm wide, 12 cm deep and 205 cm
+        -- high, and the rails lie between them. BOX_DEPTH and BOX_OVER leave
+        -- room to aim at something that thin.
+        local BOX_DEPTH = 30       -- cm to both sides of the line
+        local BOX_OVER = 30        -- cm over the top rail of an obstacle
+        local POST_WIDTH = 35      -- cm past each end of the rails
+        local POST_HEIGHT = 205
+        local FLAGS_APART = 1.3    -- the flags of a line reach this much of its half width from its middle
+
+        -- The line the player looks along: where it starts, at the camera, its
+        -- direction, and from how far along it on something is looked at. In third
+        -- person the camera is behind the player, and what stands between the two
+        -- isn't what they look at.
+        local function sight(feet)
+            local camera = feet.camera or { x = feet.x, y = feet.y, z = feet.z + EYES }
+            local pitch, heading = math.rad(feet.camera and feet.pitch or EYES_DOWN), math.rad(feet.yaw)
+            local level = math.cos(pitch)
+            local forward_x, forward_y = math.cos(heading), math.sin(heading)
+            local from = 0
+            if level > 0.01 then from = math.max(0, ((feet.x - camera.x) * forward_x + (feet.y - camera.y) * forward_y) / level) end
+            return { x = camera.x, y = camera.y, z = camera.z, dx = level * forward_x, dy = level * forward_y, dz = math.sin(pitch), from = from }
+        end
+
+        -- One pair of sides of a box: what of the line of sight from `near` to
+        -- `far` lies between `low` and `high`, for a line that starts at `start`
+        -- there and goes on by `direction`. Nil if nothing of it does.
+        local function between(near, far, start, direction, low, high)
+            if math.abs(direction) < 1e-6 then
+                if start < low or start > high then return nil end
+                return near, far
+            end
+            local first, second = (low - start) / direction, (high - start) / direction
+            if first > second then first, second = second, first end
+            near, far = math.max(near, first), math.min(far, second)
+            if near > far then return nil end
+            return near, far
+        end
+
+        -- Where the line of sight goes through a box that stands on `line`: how
+        -- far along it goes in and comes out, or nil if it misses the box. The box
+        -- reaches from `left` to `right` along the line, BOX_DEPTH to both of its
+        -- sides, and from the ground at `base` up to `top`.
+        local function through(ray, line, base, left, right, top)
+            local x, y = ray.x - line.x, ray.y - line.y
+            local near, far = between(-math.huge, math.huge, x * line.forward_x + y * line.forward_y,
+                ray.dx * line.forward_x + ray.dy * line.forward_y, -BOX_DEPTH, BOX_DEPTH)
+            if near then
+                near, far = between(near, far, y * line.forward_x - x * line.forward_y, ray.dy * line.forward_x - ray.dx * line.forward_y, left, right)
+            end
+            if near then near, far = between(near, far, ray.z - base, ray.dz, 0, top) end
+            return near, far
+        end
+
+        -- What the player looks at within LOOK_RADIUS of where they stand: an
+        -- obstacle, the start or the finish, or the ground of the arena. Returns "obstacle"
+        -- with its number, "start" or "finish", each with what stands there, or
+        -- "place" for the ground, or nil. What is offered now, `kept` with
+        -- `kept_index`, is looked at up to LOOK_KEPT further away.
+        function looked_at(feet, kept, kept_index)
+            local ray = sight(feet)
+            local function within(along, kind, index)
+                local x, y = ray.x + ray.dx * along - feet.x, ray.y + ray.dy * along - feet.y
+                local radius = LOOK_RADIUS + ((kind == kept and index == kept_index) and LOOK_KEPT or 0)
+                return x * x + y * y <= radius * radius
+            end
+
+            -- The nearest obstacle or line the player looks at, past where they stand.
+            local best, kind, index, entry = math.huge, nil, nil, nil
+            local function look(line, base, left, right, top, what, number, standing)
+                local near, far = through(ray, line, base, left, right, top)
+                if not near or far < ray.from then return end
+                near = math.max(near, ray.from)
+                if near < best then best, kind, index, entry = near, what, number, standing end
+            end
+            for number, obstacle in ipairs(built.obstacles) do
+                local line, base = obstacle.line, obstacle.place.z
+                local _, _, away = nearest_on(line, feet.x, feet.y)
+                if away <= LOOK_RADIUS + LOOK_KEPT then
+                    -- The rails, and the two posts with their flags, which are higher.
+                    look(line, base, -line.half, line.half, obstacle.height * 100 + BOX_OVER, "obstacle", number, obstacle)
+                    look(line, base, -line.half - POST_WIDTH, -line.half, POST_HEIGHT, "obstacle", number, obstacle)
+                    look(line, base, line.half, line.half + POST_WIDTH, POST_HEIGHT, "obstacle", number, obstacle)
+                end
+            end
+            for _, key in ipairs(LINES) do
+                -- A line is its two flags and what is between them.
+                local line = built[key]
+                local reach = line.half * FLAGS_APART
+                look(line, built.lines[key].place.z, -reach, reach, POST_HEIGHT, key, nil, built.lines[key])
+            end
+            if kind then
+                if within(best, kind, index) then return kind, index, entry end
+                return nil -- too far away, and in front of the ground there
+            end
+
+            -- Otherwise the ground, for who looks down at it inside of the arena:
+            -- to its edge and no further, as nothing is set down outside of it.
+            if ray.dz < -0.01 then
+                local along = (ray.z - feet.z) / -ray.dz
+                if along > 0 and within(along, "place", nil) and not left_arena(ray.x + ray.dx * along, ray.y + ray.dy * along, 0) then
+                    return "place"
+                end
+            end
+            return nil
         end
     end
 
-    if os.clock() - board_looked < 1 then return end
-    board_looked = os.clock()
-    if point and not valid(point.actor) then point = nil end -- gone with the map
-    if point or not get_subject() then return end
-    local board, distance = find_board()
-    if not board then return end
-    -- The board says whether it can be used and that it was: both are listened to.
-    local can = listen(BOARD_FUNCTIONS .. "CanInteract", function(context)
-        -- A board without a race says no. What is returned here replaces that;
-        -- the parameters are the controller and who interacts, not the answer.
-        if point and is_object(context, point.address) then return true end
-    end)
-    local used = listen(BOARD_FUNCTIONS .. "OnClientInteraction", function(context)
-        if point and is_object(context, point.address) then menu_wanted = true end
-    end)
-    if can and used then spawn_point(board, distance) end
+    local function spawn_tool(subject)
+        local location = subject:K2_GetActorLocation()
+        local actor = spawn_board({ X = location.X, Y = location.Y, Z = location.Z }, { Pitch = 0, Yaw = 0, Roll = 0 })
+        if not actor then
+            log_once("The point to change the course can't be put into the world.")
+            return false
+        end
+        local component = actor.Interactable
+        tool = { actor = actor, address = actor:GetAddress(), component = component, at = { x = location.X, y = location.Y, z = location.Z },
+            active = false, usable = false, used = false }
+        -- The game looks for a point around its actor, not around the point: the
+        -- actor is moved, with the point in its middle.
+        try("letting the editor's point move", function() actor.RootComponent:SetMobility(MOVABLE) end)
+        try("the place of the editor's point", function() component:K2_SetRelativeLocation({ X = 0, Y = 0, Z = 0 }, false, {}, true) end)
+        -- An obstacle or the ground between the camera and the point doesn't hide it.
+        try("seeing the editor's point through an obstacle", function() component.bIgnoreLineOfSightChecks = true end)
+        try("the editor's point for who is on foot", function() component.MountedOptions = NOT_MOUNTED end)
+        try("the name of the editor's point", function() component:SetInteractionNameText(make_text(TITLE)) end)
+        -- Not shown before it offers something, see `offer`.
+        try("hiding the editor's point", function() component:SetHideWidget(true) end)
+        log("The point to change the course is in the world.")
+        return true
+    end
+
+    -- What the point offers to do: the game's card of a point only shows
+    -- this. A point that offers nothing, with nil, isn't shown.
+    local function offer(text)
+        if tool.text == text then return end
+        tool.text = text
+        try("the text of the editor's point", function()
+            if text then tool.component:SetInteractionActionText(make_text(text)) end
+            -- The card reads the text when the point is shown, which this repeats.
+            tool.component:SetHideWidget(text == nil)
+        end)
+    end
+
+    -- The point rests: it offers nothing and can't be used.
+    local function rest()
+        tool.active, tool.usable, tool.used = false, false, false
+        offer(nil)
+    end
+
+    local function move_tool(x, y, z)
+        local at = tool.at
+        if math.abs(at.x - x) < 1 and math.abs(at.y - y) < 1 and math.abs(at.z - z) < 1 then return end
+        at.x, at.y, at.z = x, y, z
+        try("moving the editor's point", function() tool.actor:K2_SetActorLocation({ X = x, Y = y, Z = z }, false, {}, true) end)
+    end
+
+    -- Where what is carried is in the drawing: in front of the player, on the
+    -- grid, inside of the arena, looking where the player looks. So it is
+    -- jumped, or crossed, from where the player stands to where they look.
+    local function carry_place(feet)
+        local heading = math.rad(feet.yaw)
+        local x, y, rotation = to_drawing(anchor, feet.x + math.cos(heading) * CARRY_AHEAD, feet.y + math.sin(heading) * CARRY_AHEAD, feet.yaw)
+        local reach_x, reach_y = 500, 500
+        if arena then reach_x, reach_y = math.max(0, arena.width / 2 - EDGE), math.max(0, arena.length / 2 - EDGE) end
+        x = snap(math.max(-reach_x, math.min(reach_x, x)), GRID)
+        y = snap(math.max(-reach_y, math.min(reach_y, y)), GRID)
+        return x, y, turned(snap(rotation, TURN))
+    end
+
+    -- Puts what is carried where `carry_place` says, when that changes.
+    local function follow_carried(feet)
+        local item = carried.item
+        local x, y, rotation = carry_place(feet)
+        if x == item.x and y == item.y and rotation == item.rotation then return end
+        item.x, item.y, item.rotation = x, y, rotation
+        local place = to_world(anchor, x, y, rotation)
+        place.z = feet.z
+        try("moving what is carried", function()
+            move_actor(carried.actor, place)
+            move_actor(carried.label, carried.kind == "obstacle" and number_place(place, item) or sign_place(place))
+            move_arrow(carried.arrow, place)
+        end)
+    end
+
+    -- Moves the point and what is carried to where the player is and looks. It
+    -- is called on every frame where UE4SS can do that: on every tick only, both
+    -- would stutter behind the camera.
+    local function follow()
+        if not tool or not tool.active or not built or not course then return end
+        local feet = view()
+        if not feet then return end
+        move_tool(point_place(feet))
+        if carried then
+            follow_carried(feet)
+            tool.kind, tool.index, tool.usable, aimed = nil, nil, true, carried.actor
+            return offer(carried.kind == "obstacle" and "Set down obstacle" or "Set down " .. carried.kind)
+        end
+
+        -- What the player looks at is meant: an obstacle or a line to change,
+        -- or the ground for a new obstacle, while the course has room for one.
+        local kind, index, entry = looked_at(feet, tool.kind, tool.index)
+        if kind == "place" then
+            tool.kind, tool.index, tool.usable, aimed = kind, nil, #course.obstacles < MAX_OBSTACLES, nil
+            return offer(tool.usable and "Place obstacle" or nil)
+        elseif kind then
+            tool.kind, tool.index, tool.usable, aimed = kind, index, true, entry.actor
+            return offer(kind == "obstacle" and "Edit obstacle " .. index or "Edit " .. kind)
+        end
+        tool.kind, tool.index, tool.usable, aimed = nil, nil, false, nil
+        offer(nil)
+    end
+
+    local function height_text(height)
+        for index, value in ipairs(HEIGHTS) do
+            if value == height then return string.format("%.2f m, %s", value, HEIGHT_NAMES[index]) end
+        end
+        return string.format("%.2f m", height)
+    end
+
+    local function metres(value)
+        return string.format("%g m", value)
+    end
+
+    local function index_of(obstacle)
+        for index, value in ipairs(course and course.obstacles or {}) do
+            if value == obstacle then return index end
+        end
+        return nil
+    end
+
+    -- Takes up an obstacle or a line of the course. Returns what to say if that
+    -- can't be done.
+    local function carry(kind, item)
+        local entry = built and built.lines[kind]
+        if kind == "obstacle" then
+            local index = index_of(item)
+            entry = built and index and built.obstacles[index]
+        end
+        if not entry then return "That isn't part of the course anymore." end
+        if run then give_up("The course is being changed: the round is over.") end
+        carried = {
+            kind = kind, item = item, actor = entry.actor, label = entry.label, arrow = entry.arrow,
+            from = { x = item.x, y = item.y, rotation = item.rotation },
+        }
+        -- Not in the way of who carries it.
+        try("carrying without walking into it", function() entry.actor:SetActorEnableCollision(false) end)
+        return nil
+    end
+
+    -- A new obstacle, carried from the start: it is part of the course once it
+    -- is set down.
+    local function carry_new(height, width)
+        local feet = view()
+        if not built or not course or not feet then return "There is no course in the arena to add to." end
+        if #course.obstacles >= MAX_OBSTACLES then return string.format("A course has up to %d obstacles.", MAX_OBSTACLES) end
+        local item = { type = "vertical", width = width, height = height, both = false }
+        item.x, item.y, item.rotation = carry_place(feet)
+        local place = to_world(anchor, item.x, item.y, item.rotation)
+        place.z = feet.z
+        local actor = spawn_obstacle(built.world, item, place)
+        if not valid(actor) then return "The obstacle of the game couldn't be put into the world, see UE4SS.log." end
+        -- Gone with the course, set down or not: the obstacle and its arrow.
+        local function keep(part) built.actors[#built.actors + 1] = part end
+        keep(actor)
+        try("carrying without walking into it", function() actor:SetActorEnableCollision(false) end)
+        if run then give_up("The course is being changed: the round is over.") end
+        carried = { kind = "obstacle", item = item, actor = actor, arrow = spawn_arrow(built.world, place, false, keep, not built.arrows_shown), fresh = true }
+        built.arrows[#built.arrows + 1] = carried.arrow
+        return nil
+    end
+
+    -- What is carried stands where it is now.
+    local function set_down()
+        local held = carried
+        carried = nil
+        if held.fresh then course.obstacles[#course.obstacles + 1] = held.item end
+        return course_changed()
+    end
+
+    -- A new obstacle: the game's five heights are offered, then the lengths of
+    -- its rails, then it is carried to its place.
+    local function new_obstacle()
+        choose("New obstacle: height", HEIGHTS, nil, height_text, function(height)
+            choose("New obstacle: width", WIDTHS, nil, metres, function(width) return carry_new(height, width) end)
+        end)
+    end
+
+    -- What `apply` changes is a change of the course.
+    local function change(apply)
+        return function(...)
+            apply(...)
+            return course_changed()
+        end
+    end
+
+    local function obstacle_menu(index)
+        local obstacle = course.obstacles[index]
+        if not obstacle then return end
+        local count = #course.obstacles
+        local name = "Obstacle " .. index
+        local entries = {
+            { "Move", function() return carry("obstacle", obstacle) end },
+            { "Height: " .. height_text(obstacle.height), function()
+                choose(name .. ": height", HEIGHTS, obstacle.height, height_text, change(function(height) obstacle.height = height end))
+            end },
+            { "Width: " .. metres(obstacle.width), function()
+                choose(name .. ": width", WIDTHS, obstacle.width, metres, change(function(width) obstacle.width = width end))
+            end },
+        }
+        if count > 1 then
+            -- Its place in the order: the obstacles after that place move one on.
+            local numbers = {}
+            for number = 1, count do numbers[number] = number end
+            entries[#entries + 1] = { string.format("Number: %d of %d", index, count), function()
+                choose(name .. ": jump it as number", numbers, index, tostring, change(function(number)
+                    local at = index_of(obstacle)
+                    if at then table.insert(course.obstacles, number, table.remove(course.obstacles, at)) end
+                end))
+            end }
+        end
+        entries[#entries + 1] = { obstacle.both and "Jump from one side only" or "Jump from both sides",
+            change(function() obstacle.both = not obstacle.both end) }
+        entries[#entries + 1] = { "Turn around", change(function() obstacle.rotation = turned(obstacle.rotation + 180) end) }
+        entries[#entries + 1] = { "Remove", change(function()
+            local at = index_of(obstacle)
+            if at then table.remove(course.obstacles, at) end
+        end), colour = "warning" }
+        show_list(name, entries)
+    end
+
+    local function line_menu(kind)
+        local line = course[kind]
+        local name = kind == "start" and "Start" or "Finish"
+        show_list(name, {
+            { "Move", function() return carry(kind, line) end },
+            { "Width: " .. metres(line.width), function()
+                choose(name .. ": width", LINE_WIDTHS, line.width, metres, change(function(width) line.width = width end))
+            end },
+            { "Turn around", change(function() line.rotation = turned(line.rotation + 180) end) },
+        })
+    end
+
+    -- The point was used.
+    local function use_tool()
+        if carried then
+            local problem = set_down()
+            if problem then open(show_message, TITLE, problem) end
+        elseif tool.kind == "place" then
+            open(new_obstacle)
+        elseif tool.kind == "obstacle" then
+            open(obstacle_menu, tool.index)
+        elseif tool.kind then
+            open(line_menu, tool.kind)
+        end
+    end
+
+    editor_tick = function()
+        if tool and not valid(tool.actor) then tool = nil end -- gone with the map
+        -- A course is changed on foot, in the arena, while no menu is open.
+        local subject, riding
+        local can = built ~= nil and course ~= nil and not course.temporary and menu == nil
+        if can then
+            subject, riding = get_subject()
+            can = subject ~= nil and not riding
+        end
+        if can then
+            local location = subject:K2_GetActorLocation()
+            can = not left_arena(location.X, location.Y)
+                and math.abs(location.X - anchor.x) < EDIT_RANGE and math.abs(location.Y - anchor.y) < EDIT_RANGE
+        end
+        if not can then
+            if tool then rest() end
+            if not menu then aimed = nil end -- what a menu is about keeps the arrow
+            -- What is carried goes back; a new obstacle is gone.
+            if put_back() and built and course and not course.temporary then
+                local ok, problem = build_course(anchor)
+                if not ok then log("The course can't be built: " .. tostring(problem)) end
+            end
+            return
+        end
+        if not tool then
+            if os.clock() - tool_tried < 5 then return end
+            tool_tried = os.clock()
+            if not spawn_tool(subject) then return end
+        end
+        tool.active = true
+        -- A menu waits until the game is through with the last box; setting
+        -- down what is carried doesn't.
+        if tool.used and (carried or not menu_leaving()) then
+            tool.used = false
+            use_tool()
+            if menu then rest() end -- a menu is open now
+        end
+        if not every_frame then follow() end
+    end
+
+    -- Where UE4SS can call the mod on every frame, the point follows then.
+    if type(LoopInGameThreadAfterFrames) == "function" and EngineTickAvailable ~= false then
+        every_frame = pcall(LoopInGameThreadAfterFrames, 1, function()
+            local ok, problem = pcall(follow)
+            if not ok then log_once("The point to change the course can't follow the player: " .. tostring(problem)) end
+        end)
+    end
 end
 
 local function test_obstacle()
     local subject = get_subject()
     if not subject then return false, "there is no character yet" end
     local feet = feet_of(subject)
+    put_back()
     course = {
         name = "test", title = "Test", temporary = true, -- not built again by itself
         start = { x = 0, y = 6, rotation = 0, width = GATE_WIDTH },
@@ -1356,6 +2515,9 @@ local function describe(output)
         built and (#built.actors .. " actors") or "no", hooked and "hooked" or "not hooked"))
     line(string.format("board: %s, list of courses: %s, display of the round: %s", point and string.format("point at %.0f m from the arena", point.distance / 100) or "no point",
         menu and "open" or "closed", display and "open" or "closed"))
+    line(string.format("editor: %s, carried: %s", not tool and "no point" or not tool.active and "resting"
+        or string.format("%s at %.0f %.0f %.0f", tool.text or "offers nothing", tool.at.x, tool.at.y, tool.at.z),
+        carried and (carried.fresh and "a new obstacle" or carried.kind) or "nothing"))
     local subject, riding, mount = get_subject()
     if subject then
         local feet = feet_of(subject)
@@ -1382,8 +2544,8 @@ end
 
 local HELP = {
     "esj corner       in each of the four corners of the arena: measures it and puts the course in its middle",
-    "esj anchor       without measuring: the middle is where you stand, the drawing's top where you look",
-    "esj menu         the list of courses, as at the race board",
+    "esj anchor       without measuring: the middle of the arena is where you stand, its far end where you look",
+    "esj menu         the menu of the race board: choose, make, rename or delete a course",
     "esj reset        give up the round",
     "esj test         one obstacle in front of you, without a course",
     "esj debug        what the mod sees, also written to UE4SS.log",
@@ -1420,7 +2582,7 @@ RegisterConsoleCommandHandler("esj", function(_, parameters, output)
                 save_settings()
                 local size = string.format("The arena is %.1f m wide and %.1f m long", arena.width, arena.length)
                 log(size .. ".")
-                output:Log(size .. ". The top of a drawing is the end you look at now.")
+                output:Log(size .. ". Its far end, to which the y axis of a course points, is the one you look at now.")
                 if course then ok, problem = show() end
             end
         end
