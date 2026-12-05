@@ -10,11 +10,11 @@
 -- A course is chosen at the race board next to the arena, which gets a second
 -- point to interact with; courses are made, renamed and deleted there too. A
 -- course is changed in the arena, on foot: a point to interact with goes with
--- the player, to place an obstacle on the ground they look at and to move,
--- change or remove what they look at. What is next has the game's arrow over
--- it, and a round is shown in the game's own display of a race. `esj` in the
--- console of the game measures the arena and says what the mod sees, see HELP
--- below.
+-- the player, to place an obstacle on the ground they look at, and is on the
+-- obstacle or the line they look at, to move, change or remove it. What is
+-- next has the game's arrow over it, and a round is shown in the game's own
+-- display of a race. `esj` in the console of the game measures the arena and
+-- says what the mod sees, see HELP below.
 --
 -- All of that is for the version of the game the mod was tried with. In
 -- another one, the mod doesn't start, see "The version of the game" below.
@@ -2148,15 +2148,36 @@ end
 -- the player and looks past their head: how far down someone looks says how
 -- far from them the ground is that they look at, wherever the camera is.
 --
+-- Where the point is, and the game's card with it: on what it offers to
+-- change, in the middle of the top rail of an obstacle or between the flags
+-- of a line, and it stays there wherever on it the player looks. What is
+-- carried has it too and takes it along. Only to place a new obstacle, which
+-- has nothing to be on yet, it goes with the camera: 2.5 m from the player
+-- where the camera looks, in first and in third person, but 12 degrees under
+-- it.
+--
 -- How the game picks the point that is meant (UpdateNearbyTargetsValues and
 -- UpdateFocusTarget of its InteractorComponent): a point counts within its
--- range of 3 m around the character, over the ground, and of those that
--- count, the one nearest to where the camera looks wins, as seen from the
--- camera. (The game has limits of 10 and 25 degrees for that angle, but
--- holds them against an angle in radians, which is never that large.) So
--- this point is kept where the camera looks, in first and in third person,
--- but 12 degrees under it: what the game itself offers there wins when it is
--- looked at more closely than that, as a horse to mount.
+-- range around the character, over the ground, and of those that count, the
+-- one nearest to where the camera looks wins, as seen from the camera. (The
+-- game has limits of 10 and 25 degrees for that angle, but holds them
+-- against an angle in radians, which is never that large.) So what the game
+-- itself offers, as a horse to mount, wins when it is looked at more closely
+-- than the point: than those 12 degrees for a new obstacle, and than the
+-- middle of what stands otherwise.
+--
+-- How far from the player the point can be. The range of a board is 3 m
+-- (InteractionRange, which IsInRangeAndArea reads each time): this point is
+-- given 12 m, which is as far as the game finds it at all. A point is in the
+-- game's index of points (UBroadphaseSubsystem) as a circle of its range or
+-- of its range for a hint, the larger one, as they are when it comes into
+-- the world: 10 m (AddToBroadphase, in BeginPlay only). The game looks 2 m
+-- around the player there (FindNearbyTargets), and the index only hears of
+-- a point that has moved by more than 2 m (OnUpdateTransform). So the point
+-- is kept within 9.5 m of the player: on something whose middle is further
+-- away, it is as near to the middle as that allows. The range for a hint is
+-- set to the same 12 m: between the two ranges, the game makes the card
+-- smaller (UpdateNearbyTargets).
 --
 -- A point that offers nothing says that it can't be used (CanInteract of its
 -- board): the game doesn't pick such a point (UpdateFocusTarget), and leaves
@@ -2167,9 +2188,6 @@ end
 
 do
     local EDIT_RANGE = 30000   -- cm around the middle of the arena, for an arena that isn't measured
-    local POINT_AHEAD = 250    -- cm from the player, over the ground: where the point is
-    local POINT_UNDER = 12     -- degrees under where the camera looks
-    local POINT_HEIGHT = 80    -- cm over the ground: where the point is if the camera can't be asked
     local CARRY_AHEAD = 300    -- cm in front of the player: where what is carried is
     local GRID, TURN = 0.5, 15 -- metres and degrees of the drawing that what is carried keeps to
     local EDGE = 0.5           -- metres from the edge of the arena that the middle of what is carried keeps
@@ -2197,22 +2215,49 @@ do
         return feet
     end
 
-    -- Where the point is: POINT_AHEAD from the player, where the camera looks
-    -- but for POINT_UNDER, see above.
-    local function point_place(feet)
-        local heading = math.rad(feet.yaw)
-        local forward_x, forward_y = math.cos(heading), math.sin(heading)
-        local camera = feet.camera
-        if not camera then return feet.x + forward_x * POINT_AHEAD, feet.y + forward_y * POINT_AHEAD, feet.z + POINT_HEIGHT end
-        -- How far along the view that is: in third person, the camera is behind the player.
-        local back_x, back_y = camera.x - feet.x, camera.y - feet.y
-        local along = back_x * forward_x + back_y * forward_y
-        local reach = math.sqrt(math.max(0, along ^ 2 - back_x ^ 2 - back_y ^ 2 + POINT_AHEAD ^ 2)) - along
-        local slope = math.tan(math.rad(math.max(-80, math.min(80, feet.pitch - POINT_UNDER))))
-        -- Not under the ground: nearer along the view instead.
-        if slope < 0 then reach = math.min(reach, (camera.z - feet.z - 10) / -slope) end
-        reach = math.max(reach, 1)
-        return camera.x + forward_x * reach, camera.y + forward_y * reach, camera.z + slope * reach
+    -- Where the point is, see above: `point_place` to place a new obstacle,
+    -- `pin_place` on what stands or is carried. In a block of their own, as
+    -- `looked_at` below.
+    local point_place, pin_place
+    do
+        local POINT_AHEAD = 250    -- cm from the player, over the ground: where the point for a new obstacle is
+        local POINT_UNDER = 12     -- degrees under where the camera looks
+        local POINT_HEIGHT = 80    -- cm over the ground: where that point is if the camera can't be asked
+        local POINT_REACH = 950    -- cm from the player, over the ground: no point is further away
+        local LINE_PIN = 100       -- cm over the ground: where the point is between the flags of a line
+
+        -- POINT_AHEAD from the player, where the camera looks but for POINT_UNDER.
+        function point_place(feet)
+            local heading = math.rad(feet.yaw)
+            local forward_x, forward_y = math.cos(heading), math.sin(heading)
+            local camera = feet.camera
+            if not camera then return feet.x + forward_x * POINT_AHEAD, feet.y + forward_y * POINT_AHEAD, feet.z + POINT_HEIGHT end
+            -- How far along the view that is: in third person, the camera is behind the player.
+            local back_x, back_y = camera.x - feet.x, camera.y - feet.y
+            local along = back_x * forward_x + back_y * forward_y
+            local reach = math.sqrt(math.max(0, along ^ 2 - back_x ^ 2 - back_y ^ 2 + POINT_AHEAD ^ 2)) - along
+            local slope = math.tan(math.rad(math.max(-80, math.min(80, feet.pitch - POINT_UNDER))))
+            -- Not under the ground: nearer along the view instead.
+            if slope < 0 then reach = math.min(reach, (camera.z - feet.z - 10) / -slope) end
+            reach = math.max(reach, 1)
+            return camera.x + forward_x * reach, camera.y + forward_y * reach, camera.z + slope * reach
+        end
+
+        -- On what stands on `line`, over the ground at `ground`: in its middle,
+        -- on the top rail of an obstacle that is `height` metres high, or
+        -- LINE_PIN up between the flags of a line, which has no height. If
+        -- the middle is further than POINT_REACH from the player, it is the
+        -- place between its ends that is nearest to the middle and within
+        -- that, or else the one nearest to the player.
+        function pin_place(feet, line, ground, height)
+            local x, y = feet.x - line.x, feet.y - line.y
+            -- Where the player stands, along the rails from the middle and away from them.
+            local along, away = y * line.forward_x - x * line.forward_y, x * line.forward_x + y * line.forward_y
+            local reach = math.sqrt(math.max(0, POINT_REACH ^ 2 - away ^ 2))
+            local aside = math.max(along - reach, math.min(along + reach, 0))
+            aside = math.max(-line.half, math.min(line.half, aside))
+            return line.x - line.forward_y * aside, line.y + line.forward_x * aside, ground + (height and height * 100 or LINE_PIN)
+        end
     end
 
     -- What the player looks at, see `looked_at` at the end of this block. In
@@ -2349,6 +2394,8 @@ do
         -- An obstacle or the ground between the camera and the point doesn't hide it.
         try("seeing the editor's point through an obstacle", function() component.bIgnoreLineOfSightChecks = true end)
         try("the editor's point for who is on foot", function() component.MountedOptions = NOT_MOUNTED end)
+        -- Used, and shown at its full size, from as far as the game finds it, see above.
+        try("the range of the editor's point", function() component.InteractionRange, component.InteractionHintRange = 1200, 1200 end)
         try("the name of the editor's point", function() component:SetInteractionNameText(make_text(TITLE)) end)
         -- Not shown before it offers something, see `offer`.
         try("hiding the editor's point", function() component:SetHideWidget(true) end)
@@ -2409,16 +2456,18 @@ do
         end)
     end
 
-    -- Moves the point and what is carried to where the player is and looks. It
-    -- is called on every frame where UE4SS can do that: on every tick only, both
-    -- would stutter behind the camera.
+    -- Moves what is carried to where the player is and looks, and the point
+    -- onto what it offers to change, or to where the camera looks. It is
+    -- called on every frame where UE4SS can do that: on every tick only, what
+    -- goes with the camera would stutter behind it.
     local function follow()
         if not tool or not tool.active or not built or not course then return end
         local feet = view()
         if not feet then return end
-        move_tool(point_place(feet))
         if carried then
             follow_carried(feet)
+            local item = carried.item
+            move_tool(pin_place(feet, make_line(to_world(anchor, item.x, item.y, item.rotation), item.width), feet.z, item.height))
             tool.kind, tool.index, tool.usable, aimed = nil, nil, true, carried.actor
             return offer(carried.kind == "obstacle" and "Set down obstacle" or "Set down " .. carried.kind)
         end
@@ -2426,12 +2475,15 @@ do
         -- What the player looks at is meant: an obstacle or a line to change,
         -- or the ground for a new obstacle, while the course has room for one.
         local kind, index, entry = looked_at(feet, tool.kind, tool.index)
+        if kind and kind ~= "place" then
+            move_tool(pin_place(feet, kind == "obstacle" and entry.line or built[kind], entry.place.z, entry.height))
+            tool.kind, tool.index, tool.usable, aimed = kind, index, true, entry.actor
+            return offer(kind == "obstacle" and "Edit obstacle " .. index or "Edit " .. kind)
+        end
+        move_tool(point_place(feet))
         if kind == "place" then
             tool.kind, tool.index, tool.usable, aimed = kind, nil, #course.obstacles < MAX_OBSTACLES, nil
             return offer(tool.usable and "Place obstacle" or nil)
-        elseif kind then
-            tool.kind, tool.index, tool.usable, aimed = kind, index, true, entry.actor
-            return offer(kind == "obstacle" and "Edit obstacle " .. index or "Edit " .. kind)
         end
         tool.kind, tool.index, tool.usable, aimed = nil, nil, false, nil
         offer(nil)

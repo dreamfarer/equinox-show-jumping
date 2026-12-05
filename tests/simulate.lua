@@ -835,6 +835,7 @@ local angle, distance = aim_of(tool)
 expect(near(angle, 12) and near(distance, 250) and near(tool.location.Y, 0) and near(tool.Interactable.place.Z, 0),
     "the point, with its actor, is 2.5 m from the player where the camera looks, a little under the middle of the screen")
 expect(tool.Interactable.bIgnoreLineOfSightChecks == true and tool.Interactable.MountedOptions == 1, "it is seen through what is in between, and is for who is on foot")
+expect(tool.Interactable.InteractionRange == 1200 and tool.Interactable.InteractionHintRange == 1200, "it is used, and shown at its full size, from as far as the game finds a point")
 stand(0, 0, 90)
 expect(near(tool.location.X, 3000) and near(tool.location.Y, 250), "it goes where the camera looks")
 console("debug")
@@ -885,6 +886,14 @@ expect(new.BoxJumpingObstacle.Height == 125 and near(new.BoxJumpingObstacle.Widt
 expect(#obstacle_lines("my-course") == 0, "it isn't part of the course before it is set down")
 expect(arrow_at(0, -8) == "from 0.0 -9.0 to 0.0 -7.5, points to 0.0 -7.0", "an arrow on the ground under it says which way it will be jumped, not: " .. arrow_at(0, -8))
 expect(tool.Interactable.shown == "Set down obstacle" and can_use(tool), "the point offers to set it down")
+-- Where the point of the editor is, in metres of the drawing and cm over the ground.
+local function tool_at(x, y, up)
+    return near(tool.location.X, 3000 + y * 100) and near(tool.location.Y, x * 100) and near(tool.location.Z, up)
+end
+expect(tool_at(0, -8, 125), "the point is on what is carried, in the middle of its top rail")
+look(-60, 0, -11, 4)
+expect(tool_at(0, -8, 125) and tool.Interactable.shown == "Set down obstacle", "and stays there when the camera looks down and a little aside")
+camera_pitch = -30
 -- It goes with the player and looks where the camera looks: on a grid of
 -- half a metre, in steps of 15 degrees, inside of the arena.
 stand(2.2, -3.1, 97)
@@ -957,6 +966,13 @@ local function arrow()
     return count < 2 and found
 end
 expect(arrow() == standing_at(OBSTACLE, 3, -4), "the obstacle that is meant has the game's arrow over it")
+-- The point, and the game's card with it, is on that obstacle: it doesn't go
+-- with the camera as the one for a new obstacle does.
+expect(tool_at(3, -4, 100), "the point is on the obstacle that is looked at, in the middle of its top rail")
+look(-20, 4.6, -5.5, -10)
+expect(tool.Interactable.shown == "Edit obstacle 4" and tool_at(3, -4, 100), "it stays there wherever on the obstacle the player looks, and from where")
+look(-30, 4.6, -8.5)
+expect(tool.Interactable.shown == "Place obstacle" and not tool_at(3, -4, 100), "the point for a new obstacle is where the camera looks again")
 -- It is its rails and its posts that are looked at: the fourth obstacle is
 -- 1 m high and 4 m wide, at (3, -4).
 look(10, 3, -5.5)
@@ -974,6 +990,11 @@ look(-5, 3, -14.7)
 expect(tool.Interactable.shown == "Edit obstacle 4", "and it is kept a little past the 10 m")
 look(-5, 3, -15.5)
 expect(tool.Interactable.shown == nil, "from 11.2 m it isn't")
+-- The game finds a point up to 12 m from the player, and one that has moved a
+-- little only later: the point is kept within 9.5 m. Along its rails, the
+-- post of the obstacle is 8.2 m away and its middle 10.5 m.
+look(-5, -7.5, -4, 90)
+expect(tool.Interactable.shown == "Edit obstacle 4" and tool_at(2, -4, 100), "on an obstacle whose middle is too far away, the point is as near to the middle as the game finds it")
 -- In third person the camera is 4 m behind the player and higher. What it
 -- looks at counts from the player on: not the obstacle behind them.
 camera_back, camera_up = 400, 200
@@ -1057,6 +1078,7 @@ expect(#standing(MESH) == 11, "and its arrow, with " .. #standing(MESH) .. " par
 -- The start and the finish are moved and made wider the same way.
 stand(0, -17.5)
 expect(tool.Interactable.shown == "Edit start" and arrow() == standing_at("BP_RaceGate_C", 0, -16), "who looks at the start is offered to change it")
+expect(tool_at(0, -16, 100), "the point is between the flags of the start, a metre over the ground")
 use()
 expect(popup.title == "Start" and rows() == "Move | Width: 4 m | Turn around", "the menu of the start, not: " .. rows())
 click("Width: 4 m")
