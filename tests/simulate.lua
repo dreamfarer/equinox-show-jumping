@@ -206,6 +206,7 @@ local function make_popup()
             return object({ SetVerticalAlignment = function() end })
         end,
         SetMaxDesiredHeight = function(self, height) self.height = height end, ClearMaxDesiredHeight = function() end,
+        SetMaxDesiredWidth = function(self, width) self.width = width end, ClearMaxDesiredWidth = function(self) self.width = nil end,
     })
     local message = object({ GetParent = function(self) return self.parent end })
     size_box.content, message.parent = message, size_box
@@ -216,9 +217,16 @@ local function make_popup()
         ["Set Accept Button"] = function(self, text) self.accept = text end,
         ["Set Decline Button"] = function(self, text) self.decline = text end,
         ["Set Message"] = function(self, text) self.text = text end,
+        IsActivated = function(self) return self.open end,
+        -- What the game's box runs when it closes: it writes its own header and
+        -- buttons. UE4SS calls who listens to it afterwards.
+        BP_OnDeactivated = function(self)
+            self.title, self.decline = "Are you sure?", "NO"
+            hook("BP_OnDeactivated")(parameter(self))
+        end,
         DeactivateWidget = function(self)
             self.open = false
-            hook("BP_OnDeactivated")(parameter(self))
+            self:BP_OnDeactivated()
         end,
     })
 end
@@ -408,7 +416,7 @@ expect(popup and popup.open and popup.title == "Show jumping" and popup.size_box
 expect(#buttons == 4 and buttons[1].text == "Straight", "there is a button for every course, by the name it was given, and none for other files")
 -- The list is in parts under the game's headers; what deletes is red; the
 -- menu itself explains nothing.
-expect(rows() == "[Choose a course] | Straight | [More] | New course | How it works | Delete a course {red}",
+expect(rows() == "[Choose a course] | Straight | [More] | How it works | New course | Delete a course {red}",
     "without a chosen course, one can be chosen, made or deleted, and a page says how it works, not: " .. rows())
 expect(popup.Text_Message.parent ~= list and popup.size_box.height == 560, "the list has no note, and is scrolled when it is long")
 -- How a round is ridden and a course is built is said on a page of its own,
@@ -419,6 +427,8 @@ expect(popup.open and popup.title == "How it works" and popup.size_box.content =
     "the page is shown in the same box, with the button to go back")
 expect(#list.children == 2 and list.children[1] == popup.Text_Message and popup.Text_Message.parent == list and popup.size_box.height == 560,
     "its text is in the list over that button, which is scrolled when it is long")
+-- A long text would be one line on its first frame, and the box as wide.
+expect(popup.Text_Message.WrapTextAt == 520 and popup.size_box.width == 582, "the text ends its lines within the box, which is as wide as the game's and no wider")
 expect(popup.text:find("<Highlight>Riding a round</>\r\n", 1, true) == 1 and popup.text:find("\r\n\r\n<Highlight>Building a course</>\r\n", 1, true),
     "the page has a part on riding a round and one on building a course, not: " .. popup.text)
 expect(popup.text:find("order of their numbers", 1, true) and popup.text:find("Get off your horse", 1, true) and popup.text:find("white arrow", 1, true)
@@ -430,8 +440,14 @@ expect(popup.open and popup.title == "Show jumping" and #buttons == 4 and rows()
 -- 15, 25 and 35, finish at 45, all straight up the drawing.
 local used = popup
 click("Straight")
-expect(not used.open and used.size_box.content == used.Text_Message and used.Text_Message.parent == used.size_box and used.Button_OK.visibility == 0,
-    "the message box is closed and as the game left it, with its text back in its place")
+-- The game fades a box out: it shows what it showed, not the game's own header.
+expect(not used.open and used.title == "Show jumping" and used.decline == "Close" and used.size_box.content ~= used.Text_Message and used.Button_OK.visibility == 1,
+    "the message box is closed, and says what it said while the game takes it off the screen, not: " .. tostring(used.title))
+for _ = 1, 20 do loop() end
+expect(used.size_box.content == used.Text_Message and used.Text_Message.parent == used.size_box and used.Button_OK.visibility == 0,
+    "once it is gone, it is as the game left it, with its text back in its place")
+expect(used.title == "Are you sure?" and used.decline == "NO" and used.Text_Message.WrapTextAt == 0 and used.size_box.width == nil,
+    "with the game's own header, buttons and width, not: " .. tostring(used.title))
 table.remove(spawned, 1) -- the point
 -- Each of them is followed by the two parts of its arrow on the ground.
 expect(#spawned == (3 + 3 + 2 + 2) * 2 and spawned[3].class.path:find("StaticMeshActor", 1, true) and spawned[4].class.path:find("StaticMeshActor", 1, true),
@@ -604,7 +620,7 @@ local function texts()
     for index, button in ipairs(buttons) do found[index] = button.text end
     return table.concat(found, " | ")
 end
-expect(rows() == "[Choose a course] | Straight  (built) {teal} | [In the arena: Straight] | Rename | Rules | Clear the arena | [More] | New course | How it works | Delete a course {red}",
+expect(rows() == "[Choose a course] | Straight  (built) {teal} | [In the arena: Straight] | Rename | Rules | Clear the arena | [More] | How it works | New course | Delete a course {red}",
     "the course that is built has the colour for it and a part of the menu for what can be done with it, not: " .. rows())
 click("Clear the arena")
 for _, item in ipairs(spawned) do expect(not item:IsValid(), "everything is removed with the course") end
@@ -711,7 +727,7 @@ end
 -- field, in the message box: the Enter key takes it, and so does the button
 -- under the field. The box stays open for what comes next.
 open_menu()
-expect(texts() == "Straight | New course | How it works | Delete a course", "without a course, one can be chosen, made or deleted, not: " .. texts())
+expect(texts() == "Straight | How it works | New course | Delete a course", "without a course, one can be chosen, made or deleted, not: " .. texts())
 click("New course")
 expect(popup.open and popup.title == "New course" and popup.size_box.content == list and rows() == "<> | Create | Back",
     "the name of a new course is asked for in the game's text field, over the button that makes the course and the one that goes back, not: " .. rows())
@@ -729,11 +745,13 @@ local same = popup
 console("menu")
 loop()
 expect(popup == same and not popup.open, "a menu isn't opened while the game takes the last box off the screen")
+expect(same.title == "Show jumping" and same.text == "A course needs a name." and same.decline == "Close" and same.Button_OK.visibility == 1,
+    "a box that is closed by its own button says what it said until it is gone, not: " .. tostring(same.title))
 wait(0.5)
 expect(popup ~= same and popup.open and popup.title == "Show jumping", "it is opened when that box is gone")
 click("New course")
 click("Back")
-expect(popup.open and popup.title == "Show jumping" and texts() == "Straight | New course | How it works | Delete a course", "the button to go back shows the menu of the board again, not: " .. texts())
+expect(popup.open and popup.title == "Show jumping" and texts() == "Straight | How it works | New course | Delete a course", "the button to go back shows the menu of the board again, not: " .. texts())
 click("New course")
 same = popup
 type_in("My Course!")
@@ -1101,7 +1119,7 @@ expect(standing_at("BP_RaceFinishLine_C", 5, 17) and #standing("BP_RaceFinishLin
 
 -- A course is renamed at the board: its file gets a name that goes with it.
 open_menu()
-expect(texts() == "My Course!  (built) | Straight | Rename | Rules | Clear the arena | New course | How it works | Delete a course",
+expect(texts() == "My Course!  (built) | Straight | Rename | Rules | Clear the arena | How it works | New course | Delete a course",
     "a course that was made is in the list, not: " .. texts())
 expect(rows():find("| [In the arena: My Course!] | Rename | Rules | Clear the arena | [More] |", 1, true), "what can be done with it is under its name, not: " .. rows())
 expect(not can_use(tool), "the course isn't changed while the menu of the board is open")
@@ -1116,7 +1134,7 @@ expect(not file_text("my-course") and saved and saved:find('"name": "Derby"', 1,
     "the course is in a file with its new name, and the old one is gone")
 expect(saved_settings():find("course=derby\n", 1, true) and #standing(OBSTACLE) == 3, "it stays chosen and built")
 expect(popup == same and popup.open and popup.title == "Show jumping" and popup.size_box.content == list
-    and texts() == "Derby  (built) | Straight | Rename | Rules | Clear the arena | New course | How it works | Delete a course" and rows():find("[In the arena: Derby]", 1, true),
+    and texts() == "Derby  (built) | Straight | Rename | Rules | Clear the arena | How it works | New course | Delete a course" and rows():find("[In the arena: Derby]", 1, true),
     "the menu of the board is shown again and has the new name only, not: " .. rows())
 -- With the button under the field: the same.
 click("Rename")
@@ -1183,7 +1201,7 @@ click("Delete")
 expect(not file_text("grand-prix-2") and #standing("BP_RaceGate_C") == 0 and #standing(LABEL) == 0 and not saved_settings():find("course=", 1, true),
     "a deleted course is gone: its file, what stood in the arena and that it was chosen")
 expect(tool:IsValid() and not can_use(tool), "without a course, there is nothing to change")
-expect(popup == same and popup.open and popup.title == "Show jumping" and texts() == "Grand Prix | Straight | New course | How it works | Delete a course",
+expect(popup == same and popup.open and popup.title == "Show jumping" and texts() == "Grand Prix | Straight | How it works | New course | Delete a course",
     "the box shows the menu of the board again with the courses that are left, not: " .. texts())
 click("Grand Prix")
 expect(#standing(OBSTACLE) == 3 and standing_at(OBSTACLE, -4, -4).BoxJumpingObstacle.Height == 150, "a course that was made in the game is read as any other")

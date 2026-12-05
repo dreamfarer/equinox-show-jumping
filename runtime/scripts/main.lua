@@ -1636,31 +1636,67 @@ do
         warning = { R = 1.27, G = 0.16, B = 0.135, A = 1.38 },
     }
     local LIST_HEIGHT = 560 -- of the 1080 of the screen: a longer list is scrolled
+    -- The game's box asks for a width of at least 581.77 for what it shows,
+    -- and more for a long text, and gives it 60 less than it asks for, the
+    -- space left and right of its place in the box: 521.77, which is why a
+    -- button of a list is 520 wide. The box of the mod asks for no more than
+    -- that least width, and its text ends its lines within what it is given
+    -- then, see `show_message`.
+    local BOX_WIDTH, WRAP_AT = 582.0, 520.0
     -- The game takes a box that closes off the screen in 0.4 s, the
     -- TransitionDuration of its layer of message boxes, and a little more.
     local GONE_AFTER = 0.5
 
     local chosen = nil     -- what was clicked or entered: a function that is run on the next tick
     local closed_at = -100 -- when the last box of the mod closed, by os.clock
+    local leaving = nil    -- that box, until it is given back to the game
 
-    -- Puts the message box back as the game expects it: it uses it again.
-    local function restore_menu()
+    -- Puts the box that closed back as the game expects it: it uses it again.
+    -- Not before the game has taken it off the screen, where it would be seen.
+    local function give_back()
+        local box = leaving
+        leaving = nil
+        if not box or not valid(box.popup) then return end
+        try("restoring the message box", function()
+            box.size_box:SetContent(box.message)
+            box.size_box:ClearMaxDesiredHeight()
+            box.popup.Button_OK:SetVisibility(VISIBLE)
+        end)
+        try("the width of the message box", function()
+            box.message.WrapTextAt = 0.0
+            box.size_box:ClearMaxDesiredWidth()
+        end)
+        -- Its own header and buttons are written by what the game runs when the
+        -- box closes, see `box_closed`. Not in a box that the game has opened
+        -- again by now: that also forgets who waits for its answer.
+        try("the texts of the message box", function()
+            if box.popup:IsActivated() == false then box.popup:BP_OnDeactivated() end
+        end)
+    end
+
+    -- The box closed. The game takes about 0.2 s to fade it out, and it keeps
+    -- what it showed for that time. When a box closes, the game writes its own
+    -- header, "Are you sure?", and its own buttons into it (BP_OnDeactivated
+    -- of WBP_Warning_Popup), and UE4SS says so afterwards: what the box said
+    -- is written again. The rest is put back when the box is gone.
+    local function box_closed()
         local closed = menu
         menu = nil
         if not closed then return end
         closed_at = os.clock()
-        try("restoring the message box", function()
-            closed.size_box:SetContent(closed.message)
-            closed.size_box:ClearMaxDesiredHeight()
-            closed.popup.Button_OK:SetVisibility(VISIBLE)
+        leaving = closed
+        if not valid(closed.popup) then return end
+        try("the message box while it closes", function()
+            closed.popup["Set Content"](closed.popup, make_text(closed.title), make_text(closed.text))
+            closed.popup["Set Decline Button"](closed.popup, make_text("Close"), PLAIN)
         end)
     end
 
     local function close_menu()
         local popup = menu and menu.popup
-        -- The game says that it closed, which puts it back.
+        -- The game says that it closed, see above.
         if valid(popup) then try("closing the message box", function() popup:DeactivateWidget() end) end
-        restore_menu()
+        box_closed()
     end
 
     -- Whether the game is still taking the last box of the mod off the screen:
@@ -1683,11 +1719,12 @@ do
     function show_message(title, text)
         if not (menu and valid(menu.popup)) then
             menu = nil
+            give_back() -- the game may open the box that closed last
             local layout = FindFirstOf("WBP_OverallUILayout_C")
             local popup_class = load_class(POPUP_ASSET)
             if not valid(layout) or not popup_class then error("the menus of the game aren't there", 0) end
             listen(POPUP_FUNCTIONS .. "BP_OnDeactivated", function(popup)
-                if menu and is_object(popup, menu.address) then restore_menu() end
+                if menu and is_object(popup, menu.address) then box_closed() end
             end)
             local popup = layout["Push Modal"](layout, popup_class)
             if not valid(popup) then error("the game didn't open its message box", 0) end
@@ -1696,9 +1733,20 @@ do
         end
         local popup = menu.popup
         menu.actions, menu.field, menu.field_address, menu.accept, menu.focus_at, menu.changed = {}, nil, nil, nil, nil, true
-        popup["Set Content"](popup, make_text(title), make_text(text or ""))
+        menu.title, menu.text = title, text or ""
+        popup["Set Content"](popup, make_text(title), make_text(menu.text))
         popup["Set Decline Button"](popup, make_text("Close"), PLAIN)
         popup.Button_OK:SetVisibility(COLLAPSED)
+        -- The text of the box ends its lines at the width it had on the frame
+        -- before, and has none on its first frame: a long text is one line
+        -- then and the box as wide as that. From there, the box gets narrower
+        -- frame by frame, by the 60 that the text is given less each time. So
+        -- the text is told where to end its lines, which it reads when it is
+        -- put into a panel, and the box doesn't ask for more than the game's.
+        try("the width of the message box", function()
+            menu.message.WrapTextAt = WRAP_AT
+            menu.size_box:SetMaxDesiredWidth(BOX_WIDTH)
+        end)
         menu.size_box:SetContent(menu.message)
         try("the height of the message box", function() menu.size_box:ClearMaxDesiredHeight() end)
         return popup
@@ -1823,6 +1871,7 @@ do
     end
 
     function menu_tick()
+        if leaving and not menu_leaving() then give_back() end
         if menu and menu.focus_at and os.clock() >= menu.focus_at then
             menu.focus_at = nil
             -- So that a name is typed without a click into the field first. With
@@ -2106,8 +2155,8 @@ do
             entries[#entries + 1] = { "Clear the arena", drop_course }
         end
         if #entries > 0 then entries[#entries + 1] = { header = "More" } end
-        entries[#entries + 1] = { "New course", function() show_field("New course", nil, "Create", create_course, show_courses) end }
         entries[#entries + 1] = { HOW_TITLE, function() show_list(HOW_TITLE, { { note = HOW_IT_WORKS }, { "Back", show_courses } }) end }
+        entries[#entries + 1] = { "New course", function() show_field("New course", nil, "Create", create_course, show_courses) end }
         if #courses > 0 then entries[#entries + 1] = { "Delete a course", show_delete, colour = "warning" } end
         show_list(TITLE, entries)
     end
