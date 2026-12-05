@@ -19,7 +19,7 @@ You need to own the game on [Steam](https://store.steampowered.com/app/3258290/E
 
 The mod works together with [Equinox: Homecoming First Person](https://github.com/dreamfarer/equinox-first-person). Both come with the same UE4SS, so install them in any order.
 
-The mod is made for one version of the game. After an update of the game, it switches itself off, so that it can't crash the game, and says so in the main menu. Download the latest release then; if there is none for the updated game yet, the game runs as without the mod until there is.
+The mod is made for one version of the game. After an update of the game, it asks in the main menu whether to load it anyway: it may still work, but it may also crash the game. Choose **Keep mod off** to play as without the mod, or **Load mod** to try it. You are asked at every start of the game until you install a release that is made for the updated game, so download the latest release then.
 
 To remove the mod, delete `EquinoxShowJumping` from `ThunderHorse/Binaries/Win64/ue4ss/Mods`. To remove UE4SS as well, delete `dwmapi.dll` and `ue4ss` from `ThunderHorse/Binaries/Win64`.
 

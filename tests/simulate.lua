@@ -170,7 +170,12 @@ local world = object({ SpawnActor = function(_, class, location, rotation) retur
 
 local commands, loop = {}, nil
 function RegisterConsoleCommandHandler(name, callback) commands[name] = callback end
-function RegisterHook(path, callback) hooks[path] = callback end
+local game = {} -- the game as the mod finds it when it starts, see below
+-- `game.unknown` is a function that this game doesn't have.
+function RegisterHook(path, callback)
+    if path == game.unknown then error("no function with that name was found") end
+    hooks[path] = callback
+end
 -- The function of the game whose name ends like this, as the mod listens to it.
 local function hook(ending)
     for path, callback in pairs(hooks) do
@@ -183,18 +188,24 @@ local function parameter(value) return { get = function() return value end, set 
 -- The game draws frames between the ticks of the mod, and UE4SS calls it on those too.
 local frame = function() end
 function LoopInGameThreadAfterFrames(_, callback) frame = callback end
+-- The loops that UE4SS runs for the mod, by what it knows each by. `loop` is
+-- the one that was begun last, while it runs.
+local loops, begun = {}, 0
 function LoopInGameThreadWithDelay(_, callback)
-    loop = function()
+    begun = begun + 1
+    local function run()
         frame()
         cpu = cpu + 0.03
         callback()
         frame()
     end
-    return 1 -- what UE4SS knows the loop by
+    loops[begun], loop = run, run
+    return begun
 end
 -- A loop that was ended isn't called again.
 function CancelDelayedAction(handle)
-    if handle == 1 then loop = nil end
+    if loops[handle] == loop then loop = nil end
+    loops[handle] = nil
 end
 -- The game's message box and what the mod puts into it.
 local popup, buttons, list, field = nil, {}, nil, nil
@@ -268,8 +279,7 @@ local time_library = object({ ["Format Time Long"] = function(_, seconds, _, out
 end })
 -- The game as the mod finds it when it starts: `version` is the game's
 -- settings object of its version, and `menu` the HUD of its main menu while
--- the player is there.
-local game = {}
+-- the player is there. `missing` is an object that this game doesn't have.
 -- That settings object, of a game that names this build and version.
 function game.says(build, version)
     local major, minor, hotfix = version:match("^(%d+)%.(%d+)%.(%d+)$")
@@ -278,11 +288,17 @@ function game.says(build, version)
 end
 function StaticFindObject(path)
     if path:find("Default__GameVersion", 1, true) and game.version then return game.version end
+    if path == game.missing then return object({ IsValid = function() return false end }) end
     if path:find("WidgetBlueprintLibrary", 1, true) then return library end
     if path:find("Default__BFL_UserInterface_C", 1, true) then return time_library end
     return object({ path = path, ForEachFunction = function() end })
 end
 function LoadAsset() end
+-- A file of Lua, as Lua reads it: the script of the mod is the only one.
+function loadfile(path)
+    game.loaded = path
+    return load(game.source, "@" .. path)
+end
 function IterateGameDirectories() -- as UE4SS lists the folders of the game
     local files = { { __name = "straight.json" }, { __name = "first.json" }, { __name = "notes.txt" } }
     return { Game = { Binaries = { Mods = { EquinoxShowJumping = { courses = { __files = files } } } } } }
@@ -1319,22 +1335,84 @@ do
     point, tool = new_point, new_tool
 end
 
--- The mod only starts in a build of the game it was tried with. In another
--- one, UE4SS gets nothing from it but the loop that says so in the main
--- menu, once, with the message box of the game's layout there.
+-- The mod only starts by itself in a build of the game it was tried with. In
+-- another one, UE4SS gets nothing from it but the loop that asks in the main
+-- menu, with the game's box for a question, whether it is to start all the
+-- same. It starts when the player says so, and otherwise does nothing.
 do
     local NOTICE = MOD .. "notice.txt"
     local OTHER = "99999-20270101T0000000000Z"
-    local shown = {}
-    local menu = object({ RootLayout = object({ ShowMessageBox = function(_, header, body) shown[#shown + 1] = { header = header, body = body } end }) })
+    local BOX = "/Game/UserInterface/Widgets/General/WBP_Warning_Popup.WBP_Warning_Popup_C"
+    local ACCEPTED = BOX .. ":BndEvt__WBP_Warning_Popup_Button_OK_K2Node_ComponentBoundEvent_3_CommonButtonBaseClicked__DelegateSignature"
+    -- The boxes that the main menu has shown: a question has two buttons, a
+    -- message has none that the mod writes on. `held` are the ones that the
+    -- main menu holds, in the order it opened them in: it shows the last of
+    -- them, and holds a box until that one is closed.
+    local shown, held, beyond = {}, {}, false
+    -- The game takes a box off the screen, to close it or because it opens
+    -- another one over it: a question has the game's own words on its title
+    -- and its buttons after that, and still its text.
+    local function off(box)
+        box.open = false
+        if box.class then box.header, box.accept, box.decline = "Are you sure?", "Yes", "No" end
+    end
+    local function hold(box)
+        if held[#held] then off(held[#held]) end
+        held[#held + 1], box.open = box, true
+        return box
+    end
+    -- A box is closed: the game shows the one under it again.
+    local function close(box)
+        local top = held[#held] == box
+        off(box)
+        for index = #held, 1, -1 do
+            if held[index] == box then table.remove(held, index) end
+        end
+        if top and held[#held] then held[#held].open = true end
+    end
+    local function question(class)
+        shown[#shown + 1] = hold(object({
+            class = class,
+            ["Set Content"] = function(self, header, body) self.header, self.body = header, body end,
+            ["Set Accept Button"] = function(self, text, colour) self.accept, self.accept_colour = text, colour end,
+            ["Set Decline Button"] = function(self, text, colour) self.decline, self.decline_colour = text, colour end,
+            IsActivated = function(self) return self.open end,
+            DeactivateWidget = close,
+        }))
+        return shown[#shown]
+    end
+    -- What the main menu holds its boxes in, as UE4SS gives a list of the
+    -- game to a mod: one that is read beyond its end is made longer.
+    local layer = object({ WidgetList = setmetatable(object({ GetArrayNum = function() return #held end }), {
+        __index = function(_, index)
+            if real_type(index) ~= "number" then return nil end
+            if index < 1 or index > #held then beyond = true end
+            return held[index]
+        end,
+    }) })
+    local function main_menu(push)
+        return object({ RootLayout = object({
+            ModalLayer = layer,
+            ShowMessageBox = function(_, header, body) shown[#shown + 1] = hold({ header = header, body = body }) end,
+            ["Push Modal"] = push,
+        }) })
+    end
+    local menu = main_menu(function(_, class) return question(class) end)
+    -- A button of a question is pressed: the game closes the box, and for
+    -- its first button, UE4SS calls who listens to it after that.
+    local function press(box, first)
+        close(box)
+        if first and hooks[ACCEPTED] then hooks[ACCEPTED](parameter(box)) end
+    end
     -- Starts the game again with the mod in it. The game names this build and
     -- version, or nothing; the script of the mod is at `path`.
     local function start(build, version, path)
-        commands, hooks, loop, frame, shown, printed = {}, {}, nil, function() end, {}, {}
-        game.menu = nil
+        commands, hooks, loop, loops, frame, shown, printed = {}, {}, nil, {}, function() end, {}, {}
+        game.menu, game.loaded, held = nil, nil, {}
         game.version = build and game.says(build, version)
         assert(load(game.source, "@" .. (path or MOD .. "scripts/main.lua")))()
     end
+    local function started() return commands.esj ~= nil end
     local function said(text)
         for _, line in ipairs(printed) do
             if line:find(text, 1, true) then return true end
@@ -1353,12 +1431,21 @@ do
         if found then found:close() end
         return found ~= nil
     end
+    -- The game is another one, and the mod has asked in the main menu.
+    local function asked(version)
+        start(OTHER, version or "1.11.0")
+        game.menu = menu
+        wait(2)
+        return shown[1]
+    end
     local standing_before = #spawned
 
-    expect(commands.esj ~= nil and not said("Not started"), "in the game it was made for, the mod has started")
+    console("debug")
+    expect(started() and not said("Not started") and said("> game: build " .. game.build) and not said("wasn't made for"),
+        "in the game it was made for, the mod has started and names the build")
 
     start(OTHER, "1.11.0")
-    expect(commands.esj == nil and next(hooks) == nil and loop ~= nil, "in another build of the game, the mod gives UE4SS no command and listens to nothing")
+    expect(not started() and next(hooks) == nil and loop ~= nil, "in another build of the game, the mod gives UE4SS no command and listens to nothing")
     expect(said("Not started") and said(game.made_for) and said(OTHER) and said("version 1.11.0") and not said("Started."), "the log says which game the mod was made for and which one this is")
     wait(3)
     expect(loop ~= nil, "the mod waits for the main menu")
@@ -1368,52 +1455,223 @@ do
     start(OTHER, "1.11.0")
     game.menu = object({}) -- the main menu before it has its layout
     wait(3)
-    expect(#shown == 0 and not exists(NOTICE), "nothing is said before the main menu is there")
+    expect(#shown == 0 and not exists(NOTICE), "nothing is asked before the main menu is there")
     game.menu = menu
     loop()
     expect(#shown == 0, "the main menu is given a moment first")
     wait(2)
-    expect(#shown == 1 and shown[1].header == "Show jumping", "then the game's message box of the main menu says it")
-    expect(shown[1].body:find("The game is version 1.11.0 now, and this version of the mod was made for version " .. game.made_for .. ".", 1, true)
-        and shown[1].body:find("stays switched off", 1, true) and shown[1].body:find("github.com/dreamfarer/equinox-show-jumping/releases", 1, true),
-        "it names both versions, says that the mod is off and where a new one is, not: " .. shown[1].body)
-    expect(not shown[1].body:find("[<>]"), "nothing in it is read as a style by the game's text")
-    expect(exists(NOTICE), "while the message is new, a file says that it is being shown")
+    local box = shown[1]
+    expect(#shown == 1 and box.class.path == BOX and box.open and box.header == "Show jumping", "then the main menu asks, with the game's box for a question")
+    expect(box.body:find("The game is version 1.11.0 now, and this version of the mod was made for version " .. game.made_for .. ".", 1, true)
+        and box.body:find("<Highlight>may also crash the game</>", 1, true) and box.body:find("github.com/dreamfarer/equinox-show-jumping/releases", 1, true),
+        "it names both versions, says what may happen and where a new version is, not: " .. box.body)
+    expect(not box.body:gsub("<Highlight>may also crash the game</>", "", 1):find("[<>]"), "nothing else in it is read as a style by the game's text")
+    expect(box.accept == "Load mod" and box.decline == "Keep mod off", "the first button loads the mod, and the one with the focus keeps it off")
+    expect(box.accept_colour.R > 0.9 and box.accept_colour.G < 0.2 and box.decline_colour.G > 0.9 and box.decline_colour.R < 0.2, "in the game's red and green")
+    expect(exists(NOTICE), "while the question is new, a file says that it is being asked")
     wait(6)
-    expect(not exists(NOTICE) and loop == nil, "the file goes when the game is still running a moment later, and the loop ends")
+    expect(not exists(NOTICE), "the file goes when the game is still running a moment later")
+    wait(60)
+    expect(loop ~= nil and #shown == 1 and not started(), "the mod waits for the answer, and nothing of it has started")
+    -- The game opens a box of its own over the question, or another mod
+    -- does: the game takes the question off the screen for as long.
+    local over = question(box.class)
+    wait(1)
+    expect(loop ~= nil and not box.open and box.header == "Are you sure?" and not said("The player keeps the mod off"), "a box that is opened over the question isn't an answer")
+    press(over, true)
+    expect(box.open and box.accept == "Yes", "the game shows the question again, with its own words on the buttons")
+    wait(1)
+    expect(loop ~= nil and not started(), "and the first button of another box isn't an answer either")
+    expect(box.header == "Show jumping" and box.accept == "Load mod" and box.decline == "Keep mod off" and said("Another box was open over the question"),
+        "the question says what it asks again")
+
+    -- The player keeps the mod off.
+    press(box, false)
+    wait(1)
+    expect(loop == nil and not started() and said("The player keeps the mod off"), "the other button ends the loop")
+    hold(box) -- the game uses the box again, for a question of its own
+    press(box, true)
     game.menu = nil
     wait(5)
     game.menu = menu
     wait(5)
-    expect(#shown == 1 and #spawned == standing_before and next(hooks) == nil and commands.esj == nil, "it is said once, and the mod does nothing else")
+    expect(#shown == 2 and #spawned == standing_before and not started() and game.loaded == nil, "it is asked once, and the mod does nothing else")
+    box = asked()
+    box.IsValid = function() return false end
+    wait(1)
+    expect(loop == nil and not started(), "a box that is gone without an answer keeps the mod off too")
+
+    -- The player lets the mod start.
+    box = asked()
+    expect(exists(NOTICE), "the question is new")
+    local asking = loop
+    press(box, true)
+    expect(not started(), "the mod doesn't start in the call of the game that says so")
+    wait(1)
+    expect(started() and said("Started.") and game.loaded == MOD .. "scripts/main.lua", "the first button starts the mod: its file is run again")
+    expect(not exists(NOTICE) and loop ~= nil and loop ~= asking and loops[1] == nil, "the loop that asked has ended, and UE4SS has the loop of the mod")
+    local command = commands.esj
+    asking()
+    expect(commands.esj == command and #shown == 1, "what asked does nothing after that")
+    console("debug")
+    expect(said("> game: build " .. OTHER .. ", which the mod wasn't made for"), "the mod says that it runs in a game it wasn't made for")
+    game.menu = nil -- the player is in the world
+    wait(2)
+    console("menu")
+    loop()
+    expect(popup and popup.open and popup.title == "Show jumping", "and it works as in the game it was made for")
+    popup:DeactivateWidget()
+    wait(2)
+    box = asked()
+    hooks[ACCEPTED](parameter(box))
+    wait(1)
+    expect(started() and box.open, "the first button is the answer, whatever the box says about itself then")
 
     -- A new build with the number of the version before.
-    start(OTHER, game.made_for)
-    game.menu = menu
-    wait(2)
-    expect(#shown == 1 and shown[1].body:find("The game was updated since this version of the mod was made.", 1, true) and not shown[1].body:find("now", 1, true),
-        "a build that is new under the same number is an update too, not: " .. shown[1].body)
+    box = asked(game.made_for)
+    expect(#shown == 1 and box.body:find("The game was updated since this version of the mod was made.", 1, true) and not box.body:find("now", 1, true),
+        "a build that is new under the same number is an update too, not: " .. box.body)
 
-    -- The game ended while the message was new: the start after that leaves
-    -- it out, and the one after that says it again.
-    expect(exists(NOTICE), "the game ends with the message on the screen")
+    -- The game ended while the question was new: the start after that leaves
+    -- it out, and the one after that asks again.
+    expect(exists(NOTICE), "the game ends with the question on the screen")
     start(OTHER, "1.11.0")
-    expect(loop == nil and commands.esj == nil and not exists(NOTICE) and said("it isn't said this time"), "the next start doesn't say it and doesn't start the mod either")
+    expect(loop == nil and not started() and not exists(NOTICE) and said("it isn't asked this time"), "the next start doesn't ask and doesn't start the mod either")
+    box = asked()
+    expect(#shown == 1 and box.accept, "the start after that asks again")
+    press(box, false)
+    wait(1)
+    expect(not exists(NOTICE), "an answer says that the game is still running, too")
+
+    -- A game that can't ask the question: the mod stays off and says so, with
+    -- the message box of the main menu.
+    local function told(why)
+        local message = shown[#shown]
+        expect(message and not message.accept and message.header == "Show jumping", why)
+        expect(message.body:find("The game is version 1.11.0 now", 1, true) and message.body:find("stays switched off", 1, true)
+            and message.body:find("github.com/dreamfarer/equinox-show-jumping/releases", 1, true) and not message.body:find("[<>]"),
+            "it names both versions, says that the mod is off and where a new version is, in plain text, not: " .. message.body)
+        wait(6)
+        expect(loop == nil and not exists(NOTICE) and not started(), "and that is all the mod does")
+    end
+    start(OTHER, "1.11.0")
+    game.menu = main_menu(nil) -- a layout that opens no box of a class
+    wait(2)
+    expect(#shown == 0 and said("It can't be asked in the main menu"), "the question can't be asked")
+    wait(1)
+    expect(#shown == 1, "a moment later")
+    told("the main menu says it instead")
+    game.missing = BOX -- the game has no such box
     start(OTHER, "1.11.0")
     game.menu = menu
+    wait(3)
+    expect(#shown == 1 and next(hooks) == nil, "no box is opened that isn't the game's box for a question")
+    told("it is said instead")
+    game.missing = nil
+    game.unknown = ACCEPTED -- the first button can't be listened to
+    start(OTHER, "1.11.0")
+    game.menu = menu
+    wait(3)
+    expect(#shown == 1, "no question is asked whose answer wouldn't be heard")
+    told("it is said instead")
+    game.unknown = nil
+    start(OTHER, "1.11.0")
+    game.menu = main_menu(function(_, class)
+        local opened = question(class)
+        opened["Set Decline Button"] = function() error("the game has no such button") end
+        return opened
+    end)
     wait(2)
-    expect(#shown == 1, "the start after that says it again")
-    wait(6)
+    box = shown[1]
+    expect(#shown == 1 and box.open == false, "a box that can't be written on is closed again")
+    wait(1)
+    expect(#shown == 2, "and a moment later")
+    press(box, true)
+    told("it is said instead")
+    expect(game.loaded == nil, "the button of the box that was closed starts nothing")
 
     -- A main menu that has changed too.
-    local asked = 0
+    local tried = 0
     start(OTHER, "1.11.0")
     game.menu = object({ RootLayout = object({ ShowMessageBox = function()
-        asked = asked + 1
+        tried = tried + 1
         error("the game has no such message box")
     end }) })
     wait(10)
-    expect(asked == 1 and loop == nil and said("It can't be said in the main menu") and not exists(NOTICE), "a main menu that can't say it is asked once and only costs a line in the log")
+    expect(tried == 1 and loop == nil and said("It can't be said in the main menu") and not exists(NOTICE), "a main menu that can't say it is asked once and only costs two lines in the log")
+
+    -- The main menu shows a box already, its own or the question of another
+    -- mod: the game shows one box at a time, so the question waits.
+    start(OTHER, "1.11.0")
+    game.menu = menu
+    loop() -- the main menu shows no box yet
+    local first = question(object({}))
+    wait(5)
+    local times = 0
+    for _, line in ipairs(printed) do
+        if line:find("The main menu shows another box", 1, true) then times = times + 1 end
+    end
+    expect(#shown == 1 and first.open and not first.header and not exists(NOTICE) and times == 1, "nothing is opened over a box that the main menu shows, which costs one line in the log")
+    press(first, false)
+    loop()
+    expect(#shown == 1, "when that box is closed, the main menu is given its moment first")
+    wait(2)
+    box = shown[2]
+    expect(#shown == 2 and box.open and box.header == "Show jumping" and first.header == "Are you sure?" and exists(NOTICE), "then it is asked")
+    press(box, true)
+    wait(1)
+    expect(started(), "and the answer counts")
+    game.missing = BOX
+    start(OTHER, "1.11.0")
+    game.menu = menu
+    first = question(object({}))
+    wait(5)
+    expect(#shown == 1, "what is said where the question can't be asked isn't opened over a box either")
+    press(first, false)
+    wait(4)
+    expect(#shown == 2, "it is said when that box is closed")
+    told("with the message box of the main menu")
+    game.missing = nil
+
+    -- A game that doesn't tell which boxes its main menu holds: the mod
+    -- couldn't tell whether its question is open, so it doesn't ask it.
+    for _, of in ipairs({ false, object({}) }) do
+        start(OTHER, "1.11.0")
+        game.menu = main_menu(function(_, class) return question(class) end)
+        game.menu.RootLayout.ModalLayer = of or nil
+        wait(4)
+        expect(#shown == 1 and not shown[1].class and said("the game doesn't tell which boxes its main menu holds"), "no question is asked of which the mod couldn't tell whether it is open")
+        told("it is said instead")
+    end
+    start(OTHER, "1.11.0")
+    game.menu = main_menu(function(_, class)
+        local opened = question(class)
+        table.remove(held) -- the game opens it somewhere else than where it holds its boxes
+        return opened
+    end)
+    wait(2)
+    box = shown[1]
+    expect(#shown == 1 and box.open == false, "a question that the main menu doesn't hold is closed again")
+    wait(2)
+    expect(#shown == 2, "and a moment later")
+    told("it is said instead")
+
+    -- The game shows the question again after another box, and the question
+    -- can't be written on any more.
+    box = asked()
+    over = question(box.class)
+    wait(1)
+    box["Set Content"] = function() error("the game has no such text") end
+    press(over, false)
+    wait(2)
+    expect(not box.open and loop == nil and not started() and said("The player keeps the mod off"), "a question that can't say what it asks again is closed, and the mod stays off")
+    -- The question is closed, and the game opens a box of its own at once.
+    box = asked()
+    press(box, false)
+    question(object({}))
+    wait(1)
+    expect(loop == nil and said("The player keeps the mod off"), "a question that was closed is over, whatever the main menu shows then")
+    expect(not beyond, "the mod never reads the list of boxes beyond its end")
 
     -- What the game says and what build_id.txt in its folder says both count.
     -- The folder of the game is the one above the folder that Binaries is in:
@@ -1426,27 +1684,36 @@ do
     end
     build_file("\239\187\191" .. game.build .. "\r\n")
     start(nil, nil, ELSEWHERE)
-    expect(commands.esj ~= nil and not said("Not started"), "the file of the game is enough when the game says nothing")
+    expect(started() and not said("Not started"), "the file of the game is enough when the game says nothing")
     start(game.build, game.made_for, ELSEWHERE)
-    expect(commands.esj ~= nil, "the mod starts when both name the build it was tried with")
+    expect(started(), "the mod starts when both name the build it was tried with")
     start(OTHER, "1.11.0", ELSEWHERE)
-    expect(commands.esj == nil and said("Not started"), "the mod doesn't start when the game names another build than its file")
+    expect(not started() and said("Not started"), "the mod doesn't start when the game names another build than its file")
     build_file(OTHER .. "\n")
     start(game.build, game.made_for, ELSEWHERE)
-    expect(commands.esj == nil and said("Not started"), "and not when the file names another build than the game")
+    expect(not started() and said("Not started"), "and not when the file names another build than the game")
     start(nil, nil, ELSEWHERE)
     game.menu = menu
     wait(2)
-    expect(commands.esj == nil and #shown == 1 and shown[1].body:find("The game was updated since", 1, true),
-        "the file alone says that the game is another one, and it is said without a folder to remember it in")
+    expect(not started() and #shown == 1 and shown[1].body:find("The game was updated since", 1, true),
+        "the file alone says that the game is another one, and it is asked without a folder to remember it in")
+    press(shown[1], true)
+    wait(1)
+    expect(started() and game.loaded == ELSEWHERE, "the mod starts from where its file is")
+    console("debug")
+    expect(said("> game: build " .. OTHER .. ", which the mod wasn't made for"), "and names the build of the file")
     build_file("<b>\n")
     start(nil, nil, ELSEWHERE)
-    expect(commands.esj == nil and said("build_id.txt: ?b?") and not said("<b>"), "a file with anything else in it is another build, and isn't logged as it is")
+    expect(not started() and said("build_id.txt: ?b?") and not said("<b>"), "a file with anything else in it is another build, and isn't logged as it is")
     os.remove("tests/build_id.txt")
     start(nil, nil, ELSEWHERE)
     game.menu = menu
     wait(2)
-    expect(commands.esj == nil and #shown == 1 and shown[1].body:find("can't find out which version of the game this is", 1, true),
+    expect(not started() and #shown == 1 and shown[1].body:find("can't find out which version of the game this is", 1, true),
         "a game that names no build anywhere isn't one the mod was tried with")
+    press(shown[1], true)
+    wait(1)
+    console("debug")
+    expect(started() and said("> game: build not known, which the mod wasn't made for"), "it starts there too when the player says so")
 end
 real_print("simulate.lua: all passed")

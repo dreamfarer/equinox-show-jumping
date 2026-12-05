@@ -17,7 +17,8 @@
 -- says what the mod sees, see HELP below.
 --
 -- All of that is for the version of the game the mod was tried with. In
--- another one, the mod doesn't start, see "The version of the game" below.
+-- another one, the mod asks before it starts, see "The version of the game"
+-- below.
 
 local json = require("json")
 local UEHelpers = require("UEHelpers")
@@ -169,10 +170,11 @@ end
 --
 -- The mod uses the game by the names that its parts have in one version of
 -- it. After an update of the game, such a name may stand for something else,
--- and what was made for the version before can crash the game. So the mod
--- only starts in a build of the game it was tried with. In any other one,
--- nothing of this file below here is run: the mod says so in the main menu,
--- once, and that is all it does.
+-- and what was made for the version before can crash the game. Often it
+-- still works. So the mod only starts by itself in a build of the game it
+-- was tried with. In any other one, it asks in the main menu whether it is
+-- to start all the same, and nothing of this file below here is run unless
+-- the player says so.
 ---------------------------------------------------------------------------
 
 local folder = debug.getinfo(1, "S").source:match("^@(.*)[/\\][^/\\]+[/\\][^/\\]+$")
@@ -189,12 +191,40 @@ do
     local MADE_FOR = "1.10.2"
     local BUILDS = { ["22472-20261130T2154478399Z"] = true }
 
-    -- What is said in the main menu comes from the game's own message box
-    -- there: the layout of the main menu shows it.
+    -- The question is asked as the main menu asks its own: its layout opens
+    -- the game's box for a question, which is given its texts then. The main
+    -- menu has that box loaded. The game calls ACCEPTED when the first of the
+    -- two buttons was pressed, and has closed the box by then. The second
+    -- button and the key to go back only close it. The second button is the
+    -- one that the game puts the focus on.
+    --
+    -- The game shows one box at a time. The layout opens its boxes in its
+    -- `ModalLayer`, which keeps them in its `WidgetList`: the box that is
+    -- shown, those that it was opened over, and one that was closed until it
+    -- has faded out. A box that another one is opened over is taken off the
+    -- screen as one that is closed is, which puts the game's own words on its
+    -- title and its buttons, and it is shown again when the other one is
+    -- closed. So the question waits until the main menu holds no box, it is
+    -- open for as long as the main menu holds its box, and it is given its
+    -- texts again when it is shown again.
+    local TITLE = "Show jumping"
     local MENU = "BP_EntryHUD_C" -- the game's HUD of the main menu; `RootLayout` is its layout
-    local AFTER = 1    -- seconds from when the main menu is there to the message
-    local SETTLED = 5  -- seconds after which a message that was shown has done no harm
+    local BOX = "/Game/UserInterface/Widgets/General/WBP_Warning_Popup.WBP_Warning_Popup_C"
+    local ACCEPTED = BOX .. ":BndEvt__WBP_Warning_Popup_Button_OK_K2Node_ComponentBoundEvent_3_CommonButtonBaseClicked__DelegateSignature"
+    -- A button of that box is as wide as half of the box, which is enough for
+    -- about 15 of the capital letters the game writes on it. The colours are
+    -- the ones the game gives the two buttons itself.
+    local LOAD, KEEP_OFF = "Load mod", "Keep mod off"
+    local RED, GREEN = { R = 1.0, G = 0.125, B = 0.135, A = 1.0 }, { R = 0.116, G = 1.0, B = 0.323, A = 1.0 }
+    local AFTER = 1    -- seconds from when the main menu is there, and holds no box, to the question
+    local SETTLED = 5  -- seconds after which a box that was shown has done no harm
     local GIVE_UP = 300 -- seconds without a main menu
+
+    -- This file is run a second time when the player says that the mod is to
+    -- start, with this word: nothing is asked then.
+    local AT_OWN_RISK = "at the player's own risk"
+    local script = debug.getinfo(1, "S").source:match("^@(.+)$")
+    local allowed = (...) == AT_OWN_RISK
 
     -- A build as it is logged: it is read from a file and from the game.
     local function plain(build)
@@ -234,7 +264,9 @@ do
     -- Both have to name a build that is known. One of them may be missing.
     local known = game_build ~= nil and (not in_file or BUILDS[in_file] == true) and (not in_game or BUILDS[in_game] == true)
 
-    if not known then
+    if not known and allowed then
+        game_build = (game_build or "not known") .. ", which the mod wasn't made for"
+    elseif not known then
         log(string.format("Not started: the mod was made for version %s of the game, and this is another one (build_id.txt: %s, the game: %s%s).",
             MADE_FOR, in_file and plain(in_file) or "not read", in_game and plain(in_game) or "not read", version and ", version " .. version or ""))
 
@@ -246,29 +278,121 @@ do
         else
             reason = "The game was updated since this version of the mod was made."
         end
-        local message = reason .. " The mod stays switched off, so that it can't crash the game.\r\n\r\n"
-            .. "Look for a new version of the mod at github.com/dreamfarer/equinox-show-jumping/releases."
+        local NEW = "\r\n\r\nLook for a new version of the mod at github.com/dreamfarer/equinox-show-jumping/releases."
+        local question = reason .. " The mod may work as before, but it <Highlight>may also crash the game</>." .. NEW
+        -- What is said where the question can't be asked.
+        local refusal = reason .. " The mod stays switched off, so that it can't crash the game." .. NEW
 
-        -- The message is a call into a game the mod doesn't know. Should the
+        -- The question is a call into a game the mod doesn't know. Should the
         -- game end by it, the file below is still there at the next start,
-        -- and the message isn't tried then: the game doesn't end by it at
+        -- and the question isn't tried then: the game doesn't end by it at
         -- every start.
         local mark = folder and folder .. "/notice.txt"
         local left = mark and io.open(mark, "r")
         if left then
             left:close()
             os.remove(mark)
-            log("The game ended while this was said in the main menu the last time: it isn't said this time.")
+            log("The game ended while this was asked in the main menu the last time: it isn't asked this time.")
             return
+        end
+        local function unmark()
+            if mark then os.remove(mark) end
+            mark = nil
         end
 
         local began, seen_at, shown_at, done = os.clock(), nil, nil, false
+        local box, address, accepted = nil, nil, false -- the question while it is open, and whether its first button was pressed
+        local stack, aside = nil, false -- what the main menu holds the question in, and whether it was seen off the screen
+        local plainly = false -- the question can't be asked: it is only said that the mod is off
+        local waits = false -- the main menu was seen with another box
+
+        -- How many boxes the main menu holds in `layer`, and whether the one at
+        -- `place` is among them. Fails where the game doesn't tell.
+        local function held(layer, place)
+            local list = valid(layer) and layer.WidgetList
+            local number, found = valid(list) and list:GetArrayNum(), false
+            if type(number) ~= "number" then error("the game doesn't tell which boxes its main menu holds", 0) end
+            -- Not read beyond its end: UE4SS makes a list longer there.
+            for index = 1, place and number or 0 do
+                local one = list[index]
+                if valid(one) and one:GetAddress() == place then found = true end
+            end
+            return number, found
+        end
+
+        local function write(popup)
+            popup["Set Content"](popup, make_text(TITLE), make_text(question))
+            popup["Set Accept Button"](popup, make_text(LOAD), RED)
+            popup["Set Decline Button"](popup, make_text(KEEP_OFF), GREEN)
+        end
+
+        -- Opens the box with the question. Where the game can't ask it, this
+        -- fails and leaves no box open.
+        local function ask(layout)
+            local class = StaticFindObject(BOX)
+            if not valid(class) then error("the game doesn't have its box for a question", 0) end
+            local layer = layout.ModalLayer
+            held(layer)
+            RegisterHook(ACCEPTED, function(context)
+                if not address then return end
+                local ok, pressed = pcall(function() return context:get() end)
+                if ok and valid(pressed) and pressed:GetAddress() == address then accepted = true end
+            end)
+            local popup = layout["Push Modal"](layout, class)
+            if not valid(popup) then error("the game didn't open its box for a question", 0) end
+            local ok, problem = pcall(function()
+                write(popup)
+                local _, there = held(layer, popup:GetAddress())
+                if not there then error("the game didn't open its box for a question where it holds its boxes", 0) end
+                box, address, stack, aside = popup, popup:GetAddress(), layer, false
+            end)
+            if ok then return end
+            -- A box that doesn't say what it asks, or of which the mod can't
+            -- tell whether it is open, isn't left open.
+            box, address, stack = nil, nil, nil
+            pcall(function() popup:DeactivateWidget() end)
+            error(problem, 0)
+        end
+
+        -- Runs this file again, from its top, as the player said: this time it
+        -- is run to its end, which starts the mod.
+        local function start()
+            local again, problem = loadfile(assert(script, "the mod doesn't know where its file is"))
+            if not again then error(problem, 0) end
+            again(AT_OWN_RISK)
+        end
+
         local function step()
             local now = os.clock()
-            if shown_at then
-                if now - shown_at < SETTLED then return end
-                if mark then os.remove(mark) end
-                done = true
+            -- The game still runs a moment after it has shown the box.
+            if shown_at and now - shown_at >= SETTLED then unmark() end
+            if box then
+                if not accepted then
+                    local told, _, there = pcall(held, stack, address)
+                    if told and there and valid(box) then
+                        if not box:IsActivated() then
+                            aside = true -- it is being closed, or another box was opened over it
+                        elseif aside then
+                            aside = false
+                            if pcall(write, box) then
+                                log("Another box was open over the question: it is shown again.")
+                            else
+                                pcall(function() box:DeactivateWidget() end)
+                            end
+                        end
+                        return
+                    end
+                end
+                box, address, stack, done = nil, nil, nil, true
+                unmark()
+                if not accepted then return log("The player keeps the mod off.") end
+                log("The player lets the mod start in this version of the game.")
+                local ok, problem = pcall(start)
+                if not ok then log("The mod can't start: " .. tostring(problem)) end
+                return
+            end
+            if shown_at then -- it was said without a question: no answer is waited for
+                if now - shown_at >= SETTLED then done = true end
                 return
             end
             local hud = FindFirstOf(MENU)
@@ -278,12 +402,31 @@ do
                 if now - began > GIVE_UP then done = true end
                 return
             end
+            -- Where the game doesn't tell what its main menu holds, the question
+            -- isn't asked, see `ask`, and what is said instead doesn't wait.
+            local told, open = pcall(function() return held(layout.ModalLayer) end)
+            if told and open > 0 then
+                if not waits then log("The main menu shows another box: the mod waits until it is closed.") end
+                waits, seen_at = true, nil
+                return
+            end
             seen_at = seen_at or now
             if now - seen_at < AFTER then return end
             local file = mark and io.open(mark, "w")
             if file then file:close() end
+            if not plainly then
+                local ok, problem = pcall(ask, layout)
+                if ok then
+                    shown_at = now
+                    return log("Asked in the main menu.")
+                end
+                -- Should a box have been opened for it, the game takes it off
+                -- the screen first: the main menu is given its moment again.
+                plainly, seen_at = true, now
+                return log("It can't be asked in the main menu: " .. tostring(problem))
+            end
             shown_at = now
-            layout:ShowMessageBox(make_text("Show jumping"), make_text(message))
+            layout:ShowMessageBox(make_text(TITLE), make_text(refusal))
             log("Said in the main menu.")
         end
         local loop
@@ -292,8 +435,8 @@ do
                 local ok, problem = pcall(step)
                 if not ok then
                     -- The game didn't end by it: nothing has to be remembered.
-                    if mark then os.remove(mark) end
-                    done = true
+                    unmark()
+                    box, address, stack, done = nil, nil, nil, true
                     log("It can't be said in the main menu: " .. tostring(problem))
                 end
             end
