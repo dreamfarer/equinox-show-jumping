@@ -105,10 +105,11 @@ local function load_object(asset)
     return nil
 end
 
-local controller_cache
+-- The controller of the player, as `check_world` found it when UE4SS called
+-- the mod this time, see "The world" below. It isn't kept for the next time.
+local controller_cache = nil
 local function get_controller()
-    if not valid(controller_cache) then controller_cache = FindFirstOf("ThunderPlayerController") end
-    return valid(controller_cache) and controller_cache or nil
+    return controller_cache
 end
 
 -- Who is judged: the horse if the player rides it, otherwise the player.
@@ -1298,7 +1299,7 @@ end
 local hooked = false
 local hook_tried_at = -100
 
-local board_tick, editor_tick, rebuild -- further down
+local board_tick, editor_tick, rebuild, check_world -- further down
 
 -- Whether this place of the world is outside of the measured arena. The arena
 -- was measured with the horse in its corners, which is not to the centimetre.
@@ -1314,6 +1315,7 @@ local function left_arena(x, y, margin)
 end
 
 local function tick()
+    check_world()
     board_tick()
     if display and not valid(display.widget) then close_display() end -- gone with the map
     if built and (not valid(built.world) or not valid(built.actors[1])) then
@@ -1612,7 +1614,7 @@ end
 
 local TITLE = "Show jumping"
 local menu = nil -- the message box while it is open: { popup, address, size_box, message, actions, field, accept, changed }
-local show_message, show_list, choose, show_question, show_field, open, menu_tick, menu_leaving
+local show_message, show_list, choose, show_question, show_field, open, menu_tick, menu_leaving, menu_gone
 
 -- In a block, as the board and the editor below: Lua allows a file 200 local
 -- variables at a time, and what is only used in here doesn't count outside.
@@ -1703,6 +1705,12 @@ do
     -- no menu is opened in that time, see above.
     function menu_leaving()
         return menu == nil and os.clock() - closed_at < GONE_AFTER
+    end
+
+    -- The world of the box has ended, see "The world" below: the box is gone
+    -- with it, and nothing of it is put back.
+    function menu_gone()
+        menu, chosen, leaving = nil, nil, nil
     end
 
     -- What the text field of the message box says: asked from the game's
@@ -1993,34 +2001,53 @@ do
         return actor
     end
 
-    -- The race board that is nearest to the middle of the arena.
+    -- How far a place of the world is from the middle of the arena, over the ground.
+    local function from_arena(place)
+        return math.sqrt((place.X - anchor.x) ^ 2 + (place.Y - anchor.y) ^ 2)
+    end
+
+    -- The race board that is nearest to the middle of the arena, of those that
+    -- are in the world now.
     local function find_board()
         local boards = FindAllOf("BP_RaceStartBoard_C")
         local best, best_distance
         for _, board in ipairs(boards or {}) do
             local address = valid(board) and board:GetAddress()
             if address and not (point and address == point.address) and not (tool and address == tool.address) then
-                local location = board:K2_GetActorLocation()
-                local distance = math.sqrt((location.X - anchor.x) ^ 2 + (location.Y - anchor.y) ^ 2)
+                local distance = from_arena(board:K2_GetActorLocation())
                 if distance < BOARD_RANGE and (not best or distance < best_distance) then best, best_distance = board, distance end
             end
         end
         return best, best_distance
     end
 
-    local function spawn_point(board, distance)
+    -- Puts the point at this board: a new one, or the one that is at another
+    -- board, which is moved as the point of the editor is.
+    local function place_point(board, distance)
         local location, rotation = board:K2_GetActorLocation(), board:K2_GetActorRotation()
-        local actor = spawn_board({ X = location.X, Y = location.Y, Z = location.Z }, { Pitch = rotation.Pitch, Yaw = rotation.Yaw, Roll = rotation.Roll })
-        if not actor then return log_once("The point at the race board can't be put into the world.") end
-        point = { actor = actor, address = actor:GetAddress(), distance = distance }
+        location = { X = location.X, Y = location.Y, Z = location.Z }
+        rotation = { Pitch = rotation.Pitch, Yaw = rotation.Yaw, Roll = rotation.Roll }
+        local actor = point and point.actor
+        if actor then
+            -- The game only moves what may move.
+            if not try("moving the point to another race board", function()
+                actor.RootComponent:SetMobility(MOVABLE)
+                actor:K2_SetActorLocationAndRotation(location, rotation, false, {}, true)
+                return true
+            end) then return end
+        else
+            actor = spawn_board(location, rotation)
+            if not actor then return log_once("The point at the race board can't be put into the world.") end
+            try("the place of the point", function()
+                actor.Interactable:K2_SetRelativeLocation(POINT_PLACE, false, {}, true)
+            end)
+            try("the name of the point", function()
+                actor.Interactable:SetInteractionNameText(make_text(TITLE))
+                actor.Interactable:SetInteractionActionText(make_text("Choose course"))
+            end)
+        end
+        point = { actor = actor, address = actor:GetAddress(), distance = distance, at = location }
         try("the size of the board", function() actor:SetActorScale3D(board:GetActorScale3D()) end)
-        try("the place of the point", function()
-            actor.Interactable:K2_SetRelativeLocation(POINT_PLACE, false, {}, true)
-        end)
-        try("the name of the point", function()
-            actor.Interactable:SetInteractionNameText(make_text(TITLE))
-            actor.Interactable:SetInteractionActionText(make_text("Choose course"))
-        end)
         log(string.format("The point to choose a course is at the race board %.0f m from the middle of the arena.", distance / 100))
     end
 
@@ -2172,10 +2199,20 @@ do
 
         if os.clock() - board_looked < 1 then return end
         board_looked = os.clock()
-        if point and not valid(point.actor) then point = nil end -- gone with the map
-        if point or not get_subject() then return end
+        if point and not valid(point.actor) then point = nil end -- taken away by the game
+        if not get_subject() then return end
+        -- The boards of the game come into the world with the land around
+        -- them, one after the other: the first one that is there needn't be
+        -- the one at the arena. So the mod keeps looking, and the point moves
+        -- to a board that is nearer to the arena than its own, by more than a
+        -- metre. The arena may be another one by now, too.
         local board, distance = find_board()
-        if board then spawn_point(board, distance) end
+        if not board then return end
+        if point then
+            point.distance = from_arena(point.at)
+            if distance > point.distance - 100 then return end
+        end
+        place_point(board, distance)
     end
 end
 
@@ -2511,6 +2548,9 @@ do
     -- goes with the camera would stutter behind it.
     local function follow()
         if not tool or not tool.active or not built or not course then return end
+        -- Between two ticks, the world may have ended: the point is gone then.
+        check_world()
+        if not tool then return end
         local feet = view()
         if not feet then return end
         if carried then
@@ -2731,6 +2771,60 @@ do
     end
 end
 
+---------------------------------------------------------------------------
+-- The world
+--
+-- Changing servers ends the world the player is in and loads it again, and
+-- so does going to the main menu and back. What the mod has put into the
+-- world and found in it ends with it: the points, the course, the display of
+-- a round, the message box, the controller.
+--
+-- What the mod still holds of those can't be asked whether it is gone: UE4SS
+-- knows an object of the game by its place in memory, and says that it is
+-- valid when an object that it has seen is at that place, which in a new
+-- world may be another one. So the mod doesn't ask. Whenever UE4SS calls it,
+-- it asks for the controller of the player, which is another one in every
+-- world, and the game gives every controller a name that it gives to nothing
+-- else. With another controller, all of the above is forgotten without being
+-- touched, and is looked for and built again as after the start of the game.
+---------------------------------------------------------------------------
+
+do
+    local known = nil -- the name of the controller of the world that the mod knows
+
+    -- The controller of the player now. The game itself says it: its game
+    -- instance is there for as long as the game runs and knows its players,
+    -- and a player their controller, which is none while a world loads.
+    local function find_controller()
+        local found = try("asking the game for the controller of the player", function()
+            local instance = UEHelpers.GetGameInstance()
+            local players = valid(instance) and instance.LocalPlayers
+            local player = players and players:GetArrayNum() > 0 and players[1]
+            return valid(player) and player.PlayerController or nil
+        end)
+        -- Not said: looked for among all that is in the game.
+        if not valid(found) then found = FindFirstOf("ThunderPlayerController") end
+        return valid(found) and found or nil
+    end
+
+    check_world = function()
+        controller_cache = find_controller()
+        local name = controller_cache and controller_cache:GetFName():ToString() or nil
+        if name == known then return end
+        known = name
+        if built or point or tool then
+            log("The world is another one. What the mod had in it is gone with it and comes back when you are at the arena.")
+        end
+        put_back()
+        display, leave_pressed, display_taken, time_library = nil, false, false, nil
+        built, run, last, aimed = nil, nil, nil, nil
+        -- A new world counts its time from zero.
+        airborne_at, jump_outcome, feedback, own_jumping, hook_tried_at = -100, 0, {}, nil, -100
+        point, tool, menu_wanted, rebuild_tried = nil, nil, false, -100
+        menu_gone()
+    end
+end
+
 local function test_obstacle()
     local subject = get_subject()
     if not subject then return false, "there is no character yet" end
@@ -2797,6 +2891,7 @@ local HELP = {
 RegisterConsoleCommandHandler("esj", function(_, parameters, output)
     local command = parameters[1]
     local ok, problem = true, nil
+    check_world()
     if command == "anchor" then
         local subject = get_subject()
         if subject then

@@ -45,7 +45,11 @@ local character = object({
     K2_GetActorRotation = function() return { Yaw = 0 } end,
     CapsuleComponent = object({ GetScaledCapsuleHalfHeight = function() return 90 end }),
 })
+-- The game gives every controller a name that it gives to nothing else: the
+-- one of another world has another one.
+local controller_name = "BP_PlayerController_C_2147481483"
 local controller = object({
+    GetFName = function() return { ToString = function() return controller_name end } end,
     OwnedMountCharacter = horse,
     PlayerCharacter = character,
     PlayerCameraManager = object({
@@ -305,10 +309,24 @@ function FindFirstOf(name)
     if name == "AC_ControllerRace_C" then return race_component end
     return controller
 end
-function FindAllOf(name) return name == "BP_RaceStartBoard_C" and { board } or nil end
+-- The race boards that are in the world: those of the game, and as in the
+-- game, those that the mod has put there, which are boards too.
+local boards = { board }
+function FindAllOf(name)
+    if name ~= "BP_RaceStartBoard_C" then return nil end
+    local found = {}
+    for _, item in ipairs(boards) do found[#found + 1] = item end
+    for _, item in ipairs(spawned) do
+        if item:IsValid() and item.class.path:find(name, 1, true) then found[#found + 1] = item end
+    end
+    return found
+end
 package.loaded.UEHelpers = {
     GetWorld = function() return world end,
-    GetGameInstance = function() return object({}) end,
+    -- The game instance knows its players, and a player their controller.
+    GetGameInstance = function()
+        return object({ LocalPlayers = { GetArrayNum = function() return 1 end, object({ PlayerController = controller }) } })
+    end,
     FindOrAddFName = function(name) return name end,
     GetKismetSystemLibrary = function() return { GetGameTimeInSeconds = function() return clock end } end,
     GetKismetTextLibrary = function() return { Conv_StringToText = function(_, text) return text end } end,
@@ -1219,6 +1237,87 @@ expect(not file_text("grand-prix"), "nothing of the test is left in the courses 
 expect(#standing(OBSTACLE) == 3 and saved_settings():find("course=straight\n", 1, true) and texts():find("^Straight  %(built%) | Rename | "),
     "the course in the arena stays when another one is deleted, not: " .. texts())
 close_box()
+
+---------------------------------------------------------------------------
+-- Changing servers
+---------------------------------------------------------------------------
+
+-- Changing servers ends the world and loads it again, with another
+-- controller. UE4SS goes on calling what the mod holds of the world that
+-- ended valid, and the game would end if any of it were used. The race boards
+-- of the new world come with the land around them, one after the other.
+do
+    stand(0, 0)
+    look(-30)
+    expect(tool:IsValid() and can_use(tool) and point:IsValid() and can_use(point) and #standing(OBSTACLE) == 3,
+        "before the change, the points and the course are in the world")
+
+    -- What a function of an object of the old world is replaced with.
+    local called = nil
+    local function end_object(item, seen)
+        if seen[item] then return end
+        seen[item] = true
+        for key, value in pairs(item) do
+            if real_type(value) == "function" and key ~= "IsValid" and key ~= "GetAddress" then
+                item[key] = function() called = called or key end
+            elseif real_type(value) == "table" and rawget(value, "__object") then
+                end_object(value, seen)
+            end
+        end
+    end
+    local seen = {}
+    for _, item in ipairs(spawned) do end_object(item, seen) end
+    spawned = {}
+    controller_name = "BP_PlayerController_C_2147461284"
+    local far = object({
+        K2_GetActorLocation = function() return { X = 12000, Y = 0, Z = 0 } end,
+        K2_GetActorRotation = function() return { Pitch = 0, Yaw = 180, Roll = 0 } end,
+        GetActorScale3D = function() return { X = 1, Y = 1, Z = 1 } end,
+    })
+    boards = { far }
+    stand(1, -1) -- the point of the editor goes with the player
+    wait(6)
+    expect(called == nil, "nothing of the world that ended is used, not: " .. tostring(called))
+    expect(said("The world is another one"), "the log says that the world is another one")
+    expect(not can_use(point) and not can_use(tool), "the points of the world that ended aren't known anymore")
+
+    -- What the mod had in the world is there again.
+    local function point_at(x)
+        for _, item in ipairs(standing("BP_RaceStartBoard_C")) do
+            if item.location.X == x then return item end
+        end
+    end
+    local new_point = point_at(12000)
+    expect(#standing("BP_RaceStartBoard_C") == 2 and new_point and new_point.Interactable.name == "Show jumping" and can_use(new_point),
+        "the new world has a point at the board that is there, and the point of the editor")
+    expect(#standing(OBSTACLE) == 3 and #standing("BP_RaceGate_C") == 1, "the course is built again")
+    local new_tool
+    for _, item in ipairs(standing("BP_RaceStartBoard_C")) do
+        if item ~= new_point then new_tool = item end
+    end
+    expect(new_tool and new_tool.Interactable.shown == "Place obstacle" and can_use(new_tool), "the course can be changed again")
+
+    -- The board at the arena comes into the world later: the point moves to it,
+    -- and stays when the land around the other board is all there is again.
+    boards = { far, board }
+    wait(1.1)
+    expect(point_at(500) == new_point and new_point.rotation.Yaw == 90 and can_use(new_point), "the point moves to a board that is nearer to the arena")
+    expect(#standing("BP_RaceStartBoard_C") == 2 and new_tool.Interactable.shown == "Place obstacle" and can_use(new_tool),
+        "and never to the point of the editor, which is a board too and in the arena")
+    boards = { far }
+    wait(1.1)
+    expect(point_at(500) == new_point, "it doesn't move to a board that is further away")
+    boards = { board }
+
+    -- The point opens the menu of the board in the new world.
+    hook("OnClientInteraction")(parameter(new_point))
+    loop()
+    expect(popup.open and popup.title == "Show jumping" and rows():find("^%[Choose a course%] | Straight  %(built%) {teal} | "),
+        "the point opens the menu, with the course that is built again, not: " .. rows())
+    close_box()
+    expect(called == nil, "nothing of the world that ended is used afterwards either, not: " .. tostring(called))
+    point, tool = new_point, new_tool
+end
 
 -- The mod only starts in a build of the game it was tried with. In another
 -- one, UE4SS gets nothing from it but the loop that says so in the main
