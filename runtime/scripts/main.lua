@@ -183,13 +183,13 @@ local game_build = nil -- the build of the game the mod runs in, for `esj debug`
 do
     -- What the mod was tried with: the version as the game shows it, and how
     -- the game names its builds of it. The game writes both to its log when
-    -- it starts ("ThunderHorse Version 1.10.2 Build ..."), and the name of the
+    -- it starts ("ThunderHorse Version 1.11.0 Build ..."), and the name of the
     -- build is in build_id.txt in the folder of the game.
     --
     -- After an update of the game: try the mod in it, then set both. A build
     -- is added to the others if the mod is to run in all of them.
-    local MADE_FOR = "1.10.2"
-    local BUILDS = { ["22472-20261130T2154478399Z"] = true }
+    local MADE_FOR = "1.11.0"
+    local BUILDS = { ["22478-20261215T2006246818Z"] = true }
 
     -- The question is asked as the main menu asks its own: its layout opens
     -- the game's box for a question, which is given its texts then. The main

@@ -1433,7 +1433,7 @@ do
     end
     -- The game is another one, and the mod has asked in the main menu.
     local function asked(version)
-        start(OTHER, version or "1.11.0")
+        start(OTHER, version or "1.99.0")
         game.menu = menu
         wait(2)
         return shown[1]
@@ -1444,15 +1444,15 @@ do
     expect(started() and not said("Not started") and said("> game: build " .. game.build) and not said("wasn't made for"),
         "in the game it was made for, the mod has started and names the build")
 
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     expect(not started() and next(hooks) == nil and loop ~= nil, "in another build of the game, the mod gives UE4SS no command and listens to nothing")
-    expect(said("Not started") and said(game.made_for) and said(OTHER) and said("version 1.11.0") and not said("Started."), "the log says which game the mod was made for and which one this is")
+    expect(said("Not started") and said(game.made_for) and said(OTHER) and said("version 1.99.0") and not said("Started."), "the log says which game the mod was made for and which one this is")
     wait(3)
     expect(loop ~= nil, "the mod waits for the main menu")
     cpu = cpu + 400
     wait(1)
     expect(loop == nil and #shown == 0, "and not for ever")
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = object({}) -- the main menu before it has its layout
     wait(3)
     expect(#shown == 0 and not exists(NOTICE), "nothing is asked before the main menu is there")
@@ -1462,7 +1462,7 @@ do
     wait(2)
     local box = shown[1]
     expect(#shown == 1 and box.class.path == BOX and box.open and box.header == "Show jumping", "then the main menu asks, with the game's box for a question")
-    expect(box.body:find("The game is version 1.11.0 now, and this version of the mod was made for version " .. game.made_for .. ".", 1, true)
+    expect(box.body:find("The game is version 1.99.0 now, and this version of the mod was made for version " .. game.made_for .. ".", 1, true)
         and box.body:find("<Highlight>may also crash the game</>", 1, true) and box.body:find("github.com/dreamfarer/equinox-show-jumping/releases", 1, true),
         "it names both versions, says what may happen and where a new version is, not: " .. box.body)
     expect(not box.body:gsub("<Highlight>may also crash the game</>", "", 1):find("[<>]"), "nothing else in it is read as a style by the game's text")
@@ -1535,7 +1535,7 @@ do
     -- The game ended while the question was new: the start after that leaves
     -- it out, and the one after that asks again.
     expect(exists(NOTICE), "the game ends with the question on the screen")
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     expect(loop == nil and not started() and not exists(NOTICE) and said("it isn't asked this time"), "the next start doesn't ask and doesn't start the mod either")
     box = asked()
     expect(#shown == 1 and box.accept, "the start after that asks again")
@@ -1548,13 +1548,13 @@ do
     local function told(why)
         local message = shown[#shown]
         expect(message and not message.accept and message.header == "Show jumping", why)
-        expect(message.body:find("The game is version 1.11.0 now", 1, true) and message.body:find("stays switched off", 1, true)
+        expect(message.body:find("The game is version 1.99.0 now", 1, true) and message.body:find("stays switched off", 1, true)
             and message.body:find("github.com/dreamfarer/equinox-show-jumping/releases", 1, true) and not message.body:find("[<>]"),
             "it names both versions, says that the mod is off and where a new version is, in plain text, not: " .. message.body)
         wait(6)
         expect(loop == nil and not exists(NOTICE) and not started(), "and that is all the mod does")
     end
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = main_menu(nil) -- a layout that opens no box of a class
     wait(2)
     expect(#shown == 0 and said("It can't be asked in the main menu"), "the question can't be asked")
@@ -1562,20 +1562,20 @@ do
     expect(#shown == 1, "a moment later")
     told("the main menu says it instead")
     game.missing = BOX -- the game has no such box
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = menu
     wait(3)
     expect(#shown == 1 and next(hooks) == nil, "no box is opened that isn't the game's box for a question")
     told("it is said instead")
     game.missing = nil
     game.unknown = ACCEPTED -- the first button can't be listened to
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = menu
     wait(3)
     expect(#shown == 1, "no question is asked whose answer wouldn't be heard")
     told("it is said instead")
     game.unknown = nil
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = main_menu(function(_, class)
         local opened = question(class)
         opened["Set Decline Button"] = function() error("the game has no such button") end
@@ -1592,7 +1592,7 @@ do
 
     -- A main menu that has changed too.
     local tried = 0
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = object({ RootLayout = object({ ShowMessageBox = function()
         tried = tried + 1
         error("the game has no such message box")
@@ -1602,7 +1602,7 @@ do
 
     -- The main menu shows a box already, its own or the question of another
     -- mod: the game shows one box at a time, so the question waits.
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = menu
     loop() -- the main menu shows no box yet
     local first = question(object({}))
@@ -1622,7 +1622,7 @@ do
     wait(1)
     expect(started(), "and the answer counts")
     game.missing = BOX
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = menu
     first = question(object({}))
     wait(5)
@@ -1636,14 +1636,14 @@ do
     -- A game that doesn't tell which boxes its main menu holds: the mod
     -- couldn't tell whether its question is open, so it doesn't ask it.
     for _, of in ipairs({ false, object({}) }) do
-        start(OTHER, "1.11.0")
+        start(OTHER, "1.99.0")
         game.menu = main_menu(function(_, class) return question(class) end)
         game.menu.RootLayout.ModalLayer = of or nil
         wait(4)
         expect(#shown == 1 and not shown[1].class and said("the game doesn't tell which boxes its main menu holds"), "no question is asked of which the mod couldn't tell whether it is open")
         told("it is said instead")
     end
-    start(OTHER, "1.11.0")
+    start(OTHER, "1.99.0")
     game.menu = main_menu(function(_, class)
         local opened = question(class)
         table.remove(held) -- the game opens it somewhere else than where it holds its boxes
@@ -1687,7 +1687,7 @@ do
     expect(started() and not said("Not started"), "the file of the game is enough when the game says nothing")
     start(game.build, game.made_for, ELSEWHERE)
     expect(started(), "the mod starts when both name the build it was tried with")
-    start(OTHER, "1.11.0", ELSEWHERE)
+    start(OTHER, "1.99.0", ELSEWHERE)
     expect(not started() and said("Not started"), "the mod doesn't start when the game names another build than its file")
     build_file(OTHER .. "\n")
     start(game.build, game.made_for, ELSEWHERE)
